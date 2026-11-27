@@ -84,7 +84,8 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     var reliable_echo: Echo = .{};
     var unreliable_echo: Echo = .{};
     var pattern: [200_000]u8 = undefined;
-    for (&pattern, 0..) |*b, i| b.* = @truncate(i *% 31);
+    // Printable, so peers whose APIs pass text as C strings can echo it intact.
+    for (&pattern, 0..) |*b, i| b.* = @intCast(' ' + (i *% 31) % 95);
     const sizes = [_]usize{ 0, 1, 7, 100, 1000, 1200, 4096, 16_000, 65_535, 65_536 };
     var closing = false;
 

@@ -29,13 +29,16 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
 
     const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });
-    const pion = b.addSystemCommand(&.{ "go", "build", "-o" });
-    pion.setCwd(b.path("interop/pion"));
-    const pion_exe = pion.addOutputFileArg(if (target.result.os.tag == .windows) "pion-peer.exe" else "pion-peer");
-    pion.addArg(".");
     const interop = b.addRunArtifact(driver);
-    interop.addFileArg(pion_exe);
-    b.step("interop", "Check interoperability with Pion (needs Go)").dependOn(&interop.step);
+    if (b.option([]const u8, "interop-peer", "Echo peer executable to test against instead of Pion")) |peer| {
+        interop.addArg(peer);
+    } else {
+        const pion = b.addSystemCommand(&.{ "go", "build", "-o" });
+        pion.setCwd(b.path("interop/pion"));
+        interop.addFileArg(pion.addOutputFileArg(if (target.result.os.tag == .windows) "pion-peer.exe" else "pion-peer"));
+        pion.addArg(".");
+    }
+    b.step("interop", "Check interoperability with an echo peer, Pion by default (needs Go)").dependOn(&interop.step);
 
     const bench = b.addExecutable(.{ .name = "rtc-bench", .root_module = executable(b, "benchmarks/rtc.zig", rtc, target, optimize) });
     const bench_step = b.step("bench", "Build the transport benchmark (run zig-out/bin/rtc-bench)");
