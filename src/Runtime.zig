@@ -368,10 +368,9 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
         try rt.ready.resize(rt.allocator, sockets.items.len);
         if (udp.wait(sockets.items, wait, rt.ready.items)) {
             if (rt.ready.items[0]) try rt.receiveFrom(rt.shared, 0);
-            for (sockets.items[1..], rt.ready.items[1..]) |socket, ready| {
-                if (!ready) continue;
-                const endpoint: *Endpoint = @fieldParentPtr("socket", socket);
-                try rt.receiveFrom(endpoint, 0);
+            // Routing never removes endpoints, so `extra` still lines up with `sockets`.
+            for (rt.extra.items, rt.ready.items[1..]) |endpoint, ready| {
+                if (ready) try rt.receiveFrom(endpoint, 0);
             }
         }
     }
