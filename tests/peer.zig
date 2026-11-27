@@ -1,0 +1,347 @@
+//! Full-stack peers over a simulated network: SDP, ICE, DTLS, SCTP, and DCEP.
+
+const std = @import("std");
+const rtc = @import("rtc");
+const testing = std.testing;
+
+const ms = std.time.ns_per_ms;
+
+const Side = struct {
+    peer: *rtc.Peer,
+    address: rtc.IpAddress,
+    connected: bool = false,
+    closed: ?rtc.Peer.CloseReason = null,
+    opened: std.ArrayList(rtc.Peer.Channel) = .empty,
+    channels_closed: usize = 0,
+    messages: std.ArrayList(struct { channel: rtc.Peer.Channel, binary: bool, data: []u8 }) = .empty,
+    candidates: std.ArrayList(rtc.Candidate) = .empty,
+    gathered: bool = false,
+
+    fn deinit(s: *Side) void {
+        for (s.messages.items) |m| testing.allocator.free(m.data);
+        s.messages.deinit(testing.allocator);
+        s.opened.deinit(testing.allocator);
+        s.candidates.deinit(testing.allocator);
+        s.peer.destroy();
+    }
+
+    fn drain(s: *Side) !void {
+        while (s.peer.pollEvent()) |event| switch (event) {
+            .connected => s.connected = true,
+            .closed => |reason| s.closed = reason,
+            .channel_open => |ch| try s.opened.append(testing.allocator, ch),
+            .channel_closed => s.channels_closed += 1,
+            .message => |m| try s.messages.append(testing.allocator, .{
+                .channel = m.channel,
+                .binary = m.binary,
+                .data = try testing.allocator.dupe(u8, m.data),
+            }),
+            .candidate => |c| try s.candidates.append(testing.allocator, c),
+            .gathering_complete => s.gathered = true,
+            .ice_state, .buffered_amount_low => {},
+        };
+    }
+};
+
+const Packet = struct { at: u64, to_a: bool, from: rtc.IpAddress, len: usize, bytes: [rtc.max_datagram]u8 };
+
+const Network = struct {
+    a: Side,
+    b: Side,
+    now: u64 = 0,
+    loss: u8 = 0,
+    delay_ms: u32 = 5,
+    prng: std.Random.DefaultPrng = .init(1),
+    queue: std.ArrayList(Packet) = .empty,
+    cert_a: rtc.Certificate,
+    cert_b: rtc.Certificate,
+
+    fn init(n: *Network, seed: u64, config: rtc.Peer.Config) !void {
+        n.* = .{ .a = undefined, .b = undefined, .prng = .init(seed), .cert_a = undefined, .cert_b = undefined };
+        try n.cert_a.generate(n.prng.random());
+        try n.cert_b.generate(n.prng.random());
+
+        var config_a = config;
+        config_a.certificate = &n.cert_a;
+        n.prng.random().bytes(&config_a.seed);
+        var config_b = config;
+        config_b.certificate = &n.cert_b;
+        n.prng.random().bytes(&config_b.seed);
+
+        n.a = .{ .peer = try rtc.Peer.create(testing.allocator, config_a), .address = try rtc.IpAddress.parse("10.0.0.1", 40000) };
+        n.b = .{ .peer = try rtc.Peer.create(testing.allocator, config_b), .address = try rtc.IpAddress.parse("10.0.0.2", 50000) };
+        try n.a.peer.addHostCandidate(rtc.socket_ip4, n.a.address);
+        try n.b.peer.addHostCandidate(rtc.socket_ip4, n.b.address);
+    }
+
+    fn deinit(n: *Network) void {
+        n.a.deinit();
+        n.b.deinit();
+        n.cert_a.deinit();
+        n.cert_b.deinit();
+        n.queue.deinit(testing.allocator);
+    }
+
+    /// Offer from A, answer from B, candidates in the descriptions.
+    fn negotiate(n: *Network) !void {
+        var offer_buffer: [4096]u8 = undefined;
+        var offer: std.Io.Writer = .fixed(&offer_buffer);
+        try n.a.peer.createOffer(n.now, &offer);
+        try n.b.peer.setRemoteDescription(n.now, .offer, offer.buffered());
+
+        var answer_buffer: [4096]u8 = undefined;
+        var answer: std.Io.Writer = .fixed(&answer_buffer);
+        try n.b.peer.createAnswer(n.now, &answer);
+        try n.a.peer.setRemoteDescription(n.now, .answer, answer.buffered());
+    }
+
+    fn collect(n: *Network, side: *Side, to_a: bool) !void {
+        var buffer: [rtc.max_datagram]u8 = undefined;
+        while (side.peer.pollTransmit(n.now, &buffer)) |t| {
+            if (n.prng.random().uintLessThan(u8, 100) < n.loss) continue;
+            const target = if (to_a) n.a.address else n.b.address;
+            if (!t.to.eql(&target)) continue;
+            var p: Packet = .{ .at = n.now + @as(u64, n.delay_ms) * ms, .to_a = to_a, .from = side.address, .len = t.data.len, .bytes = undefined };
+            @memcpy(p.bytes[0..t.data.len], t.data);
+            try n.queue.append(testing.allocator, p);
+        }
+    }
+
+    fn step(n: *Network) !bool {
+        try n.a.drain();
+        try n.b.drain();
+        try n.collect(&n.a, false);
+        try n.collect(&n.b, true);
+
+        var next: ?u64 = null;
+        for (n.queue.items) |p| next = if (next) |x| @min(x, p.at) else p.at;
+        if (n.a.peer.timeout()) |at| next = if (next) |x| @min(x, at) else at;
+        if (n.b.peer.timeout()) |at| next = if (next) |x| @min(x, at) else at;
+        const at = next orelse return false;
+        n.now = @max(n.now, at);
+
+        var i: usize = 0;
+        while (i < n.queue.items.len) {
+            if (n.queue.items[i].at > n.now) {
+                i += 1;
+                continue;
+            }
+            const p = n.queue.swapRemove(i);
+            const to = if (p.to_a) &n.a else &n.b;
+            to.peer.handleReceive(n.now, rtc.socket_ip4, p.from, p.bytes[0..p.len]);
+        }
+        n.a.peer.handleTimeout(n.now);
+        n.b.peer.handleTimeout(n.now);
+        return true;
+    }
+
+    fn runUntil(n: *Network, limit_ms: u64, comptime done: fn (*Network) bool) !void {
+        const deadline = n.now + limit_ms * ms;
+        while (n.now < deadline) {
+            if (done(n)) return;
+            if (!try n.step()) break;
+        }
+        try n.a.drain();
+        try n.b.drain();
+        if (!done(n)) return error.TestTimeout;
+    }
+};
+
+fn bothConnected(n: *Network) bool {
+    return n.a.connected and n.b.connected;
+}
+
+fn nethernetChannels(peer: *rtc.Peer) ![2]rtc.Peer.Channel {
+    return .{
+        try peer.createChannel(.{ .label = "ReliableDataChannel" }),
+        try peer.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 }),
+    };
+}
+
+test "peers connect, open channels in band, and exchange messages" {
+    var n: Network = undefined;
+    try n.init(1, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 2 and net.a.opened.items.len == 2;
+        }
+    }.f);
+    const info = n.b.peer.channelInfo(n.b.opened.items[1]).?;
+    try testing.expectEqualStrings("UnreliableDataChannel", info.label);
+    try testing.expect(!info.ordered);
+    try testing.expectEqual(@as(?u16, 0), info.max_retransmits);
+    // The answerer is the DTLS client by default, so the offerer's streams are odd.
+    try testing.expectEqual(@as(?u16, 1), n.a.peer.channelInfo(channels[0]).?.stream);
+
+    try n.a.peer.send(channels[0], "hello", false);
+    try n.a.peer.send(channels[0], "", true);
+    var big: [100_000]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i);
+    try n.a.peer.send(channels[0], &big, true);
+    try n.b.peer.send(n.b.opened.items[0], "reply", false);
+
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.messages.items.len == 3 and net.a.messages.items.len == 1;
+        }
+    }.f);
+    try testing.expectEqualStrings("hello", n.b.messages.items[0].data);
+    try testing.expect(!n.b.messages.items[0].binary);
+    try testing.expectEqual(@as(usize, 0), n.b.messages.items[1].data.len);
+    try testing.expect(n.b.messages.items[1].binary);
+    try testing.expectEqualSlices(u8, &big, n.b.messages.items[2].data);
+    try testing.expectEqualStrings("reply", n.a.messages.items[0].data);
+
+    const huge = try testing.allocator.alloc(u8, 300_000);
+    defer testing.allocator.free(huge);
+    try testing.expectError(error.MessageTooLarge, n.a.peer.send(channels[0], huge, true));
+
+    n.a.peer.close(n.now);
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.a.closed != null and net.b.closed != null;
+        }
+    }.f);
+    try testing.expectEqual(rtc.Peer.CloseReason.closed, n.a.closed.?);
+    try testing.expectEqual(rtc.Peer.CloseReason.closed, n.b.closed.?);
+}
+
+test "connects and delivers reliably through loss" {
+    var n: Network = undefined;
+    try n.init(2, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    n.loss = 20;
+
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(30_000, bothConnected);
+
+    var payload: [2000]u8 = undefined;
+    for (0..200) |i| {
+        std.mem.writeInt(u32, payload[0..4], @intCast(i), .little);
+        try n.a.peer.send(channels[0], payload[0 .. 4 + i * 9], true);
+        n.a.peer.send(channels[1], payload[0..64], true) catch {};
+    }
+    try n.runUntil(120_000, struct {
+        fn f(net: *Network) bool {
+            var reliable: usize = 0;
+            for (net.b.messages.items) |m| {
+                if (m.data.len != 64) reliable += 1;
+            }
+            return reliable == 200;
+        }
+    }.f);
+
+    var expected: u32 = 0;
+    for (n.b.messages.items) |m| {
+        if (m.data.len == 64) continue;
+        try testing.expectEqual(expected, std.mem.readInt(u32, m.data[0..4], .little));
+        expected += 1;
+    }
+}
+
+test "closing a channel closes it on both sides" {
+    var n: Network = undefined;
+    try n.init(3, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 2;
+        }
+    }.f);
+
+    try n.a.peer.send(channels[0], "last", false);
+    n.a.peer.closeChannel(channels[0]);
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.a.channels_closed == 1 and net.b.channels_closed == 1;
+        }
+    }.f);
+    try testing.expectEqualStrings("last", n.b.messages.items[0].data);
+    try testing.expectError(error.InvalidState, n.a.peer.send(channels[0], "late", false));
+    try testing.expect(n.a.peer.channelInfo(channels[1]) != null);
+}
+
+test "rejects a peer whose certificate does not match its description" {
+    var n: Network = undefined;
+    try n.init(4, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+
+    var offer_buffer: [4096]u8 = undefined;
+    var offer: std.Io.Writer = .fixed(&offer_buffer);
+    try n.a.peer.createOffer(n.now, &offer);
+    // Tamper with one digit of the fingerprint, as a forged description would.
+    const text = offer.buffered();
+    const at = std.mem.indexOf(u8, text, "sha-256 ").? + 8;
+    text[at] = if (text[at] == '0') '1' else '0';
+    try n.b.peer.setRemoteDescription(n.now, .offer, text);
+
+    var answer_buffer: [4096]u8 = undefined;
+    var answer: std.Io.Writer = .fixed(&answer_buffer);
+    try n.b.peer.createAnswer(n.now, &answer);
+    try n.a.peer.setRemoteDescription(n.now, .answer, answer.buffered());
+
+    try n.runUntil(40_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.closed != null;
+        }
+    }.f);
+    try testing.expect(!n.b.connected);
+    try testing.expectEqual(rtc.Peer.CloseReason.dtls_failed, n.b.closed.?);
+}
+
+test "pre-negotiated channels skip DCEP" {
+    var n: Network = undefined;
+    try n.init(5, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const a = try n.a.peer.createChannel(.{ .id = 7 });
+    const b = try n.b.peer.createChannel(.{ .id = 7 });
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+    try n.a.peer.send(a, "negotiated", false);
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.messages.items.len == 1;
+        }
+    }.f);
+    try testing.expectEqual(b, n.b.messages.items[0].channel);
+}
+
+test "abort tears down the remote quickly" {
+    var n: Network = undefined;
+    try n.init(6, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    _ = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+    const start = n.now;
+    n.a.peer.abort();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.closed != null;
+        }
+    }.f);
+    try testing.expect(n.now - start < 100 * ms);
+}
+
+test "connect timeout fails a peer that never hears back" {
+    var n: Network = undefined;
+    try n.init(7, .{ .certificate = undefined, .seed = undefined, .connect_timeout_ms = 5000 });
+    defer n.deinit();
+    n.loss = 100;
+    try n.negotiate();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.a.closed != null;
+        }
+    }.f);
+    try testing.expectEqual(rtc.Peer.CloseReason.timeout, n.a.closed.?);
+}

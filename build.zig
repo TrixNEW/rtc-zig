@@ -14,9 +14,16 @@ pub fn build(b: *std.Build) void {
     rtc.addImport("mbedtls", mbedtls.bindings);
     rtc.linkLibrary(mbedtls.library);
 
-    const tests = b.addTest(.{ .root_module = rtc });
-    const test_step = b.step("test", "Run the unit tests");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Run unit and integration tests");
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc })).step);
+
+    const integration = b.createModule(.{
+        .root_source_file = b.path("tests/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    integration.addImport("rtc", rtc);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
 }
 
 const Mbedtls = struct {

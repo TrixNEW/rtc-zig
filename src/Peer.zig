@@ -1,0 +1,879 @@
+//! A WebRTC peer connection limited to data channels, driven Sans-I/O.
+//!
+//! The caller feeds datagrams with `handleReceive`, drives time with
+//! `handleTimeout` at `timeout()`, sends what `pollTransmit` produces, and
+//! drains `pollEvent`. Nothing here owns a socket, a thread, or a clock.
+//!
+//! Ownership and lifetime:
+//! - A peer is heap allocated by `create` and must not be copied; `destroy`
+//!   releases everything it owns, immediately and without notifying the remote
+//!   (use `close` first for that).
+//! - Data passed to `send` is copied. Message data in an event is borrowed
+//!   until the next `pollEvent`. A transmit's data lives in the caller's buffer.
+//! - A peer is not thread-safe; call it from one thread at a time. It never
+//!   calls back into the caller.
+//!
+//! Security: the remote is authenticated only by the DTLS fingerprint in its
+//! description. The application must make sure that description reached it
+//! over an authenticated channel; rtc-zig cannot tell a forged one apart.
+
+const Peer = @This();
+
+const std = @import("std");
+const net = @import("net.zig");
+const ice = @import("ice.zig");
+const sdp = @import("sdp.zig");
+const dtls = @import("dtls.zig");
+const stun = @import("stun.zig");
+const turn = @import("turn.zig");
+const channel = @import("channel.zig");
+const Association = @import("sctp/Association.zig");
+const Allocator = std.mem.Allocator;
+const IpAddress = net.IpAddress;
+
+const ms = std.time.ns_per_ms;
+
+pub const Config = struct {
+    certificate: *dtls.Certificate,
+    /// Seeds the peer's CSPRNG. Must come from a secure source in production,
+    /// for example `std.Io.randomSecure`; tests may pass a fixed value.
+    seed: [32]u8,
+    ice: ice.Config = .{},
+    sctp: Association.Config = .{},
+    /// Largest UDP payload this peer sends, including any TURN framing.
+    mtu: u16 = 1200,
+    /// Advertised in `a=max-message-size`.
+    max_message_size: u32 = 256 * 1024,
+    max_channels: u16 = 64,
+    /// ICE, DTLS, and SCTP must all be up within this long of the remote
+    /// description being applied.
+    connect_timeout_ms: u32 = 30_000,
+    /// How long `close` waits for the SCTP shutdown before giving up.
+    close_timeout_ms: u32 = 3_000,
+    /// DTLS role taken when answering an offer with `a=setup:actpass`.
+    answer_role: dtls.Role = .client,
+};
+
+pub const Channel = packed struct(u32) {
+    index: u16,
+    generation: u16,
+};
+
+pub const State = enum { new, connecting, connected, closing, closed, failed };
+
+pub const CloseReason = enum { closed, ice_failed, dtls_failed, sctp_failed, timeout };
+
+pub const Message = struct {
+    channel: Channel,
+    binary: bool,
+    /// Borrowed until the next `pollEvent`.
+    data: []const u8,
+};
+
+pub const Event = union(enum) {
+    /// A local candidate to signal to the remote (trickle ICE).
+    candidate: ice.Candidate,
+    gathering_complete,
+    ice_state: ice.State,
+    /// DTLS and SCTP are up; channels can carry data.
+    connected,
+    channel_open: Channel,
+    channel_closed: Channel,
+    message: Message,
+    buffered_amount_low: Channel,
+    /// Emitted once. The peer sends nothing further except what is already queued.
+    closed: CloseReason,
+};
+
+pub const SendError = error{ InvalidState, MessageTooLarge, WouldBlock, OutOfMemory };
+
+pub const ChannelInfo = struct {
+    label: []const u8,
+    protocol: []const u8,
+    ordered: bool,
+    max_retransmits: ?u16,
+    max_lifetime_ms: ?u16,
+    stream: ?u16,
+    state: channel.State,
+};
+
+pub const Stats = struct {
+    state: State,
+    ice_state: ice.State,
+    selected_remote: ?IpAddress,
+    datagrams_sent: u64,
+    datagrams_received: u64,
+    bytes_sent: u64,
+    bytes_received: u64,
+    smoothed_rtt_ns: ?u64,
+    congestion_window: usize,
+    bytes_in_flight: usize,
+};
+
+const Slot = struct {
+    generation: u16 = 0,
+    used: bool = false,
+    stream: ?u16 = null,
+    label: []u8 = &.{},
+    protocol: []u8 = &.{},
+    ordered: bool = true,
+    max_retransmits: ?u16 = null,
+    max_lifetime_ms: ?u16 = null,
+    priority: u16 = 256,
+    negotiated: bool = false,
+    state: channel.State = .connecting,
+    /// Until the remote acknowledges an in-band open, messages go ordered (RFC 8832 section 6).
+    acknowledged: bool = false,
+    reset_out: bool = false,
+    reset_in: bool = false,
+};
+
+allocator: Allocator,
+config: Config,
+csprng: std.Random.DefaultCsprng,
+
+agent: ice.Agent,
+session: dtls.Session = undefined,
+has_session: bool = false,
+association: Association = undefined,
+has_association: bool = false,
+outbox: net.Outbox = .init(64),
+
+state: State = .new,
+local_kind: ?enum { offer, answer } = null,
+remote_text: ?[]u8 = null,
+remote: sdp.Remote = undefined,
+has_remote: bool = false,
+dtls_role: ?dtls.Role = null,
+session_id: u64,
+session_version: u64 = 1,
+
+channels: std.ArrayList(Slot) = .empty,
+streams: std.array_hash_map.Auto(u16, u16) = .empty,
+events: std.ArrayList(Event) = .empty,
+event_head: usize = 0,
+
+connect_deadline: ?u64 = null,
+close_deadline: ?u64 = null,
+plain: [net.max_datagram]u8 = undefined,
+
+datagrams_sent: u64 = 0,
+datagrams_received: u64 = 0,
+bytes_sent: u64 = 0,
+bytes_received: u64 = 0,
+
+pub fn create(allocator: Allocator, config: Config) Allocator.Error!*Peer {
+    const p = try allocator.create(Peer);
+    p.* = .{
+        .allocator = allocator,
+        .config = config,
+        .csprng = .init(config.seed),
+        .agent = undefined,
+        .session_id = 0,
+    };
+    p.agent = .init(allocator, p.random(), config.ice, .controlling);
+    p.session_id = p.random().int(u63);
+    return p;
+}
+
+pub fn destroy(p: *Peer) void {
+    if (p.has_association) p.association.deinit();
+    if (p.has_session) p.session.deinit();
+    p.agent.deinit();
+    p.outbox.deinit(p.allocator);
+    if (p.remote_text) |text| p.allocator.free(text);
+    for (p.channels.items) |*slot| p.freeSlot(slot);
+    p.channels.deinit(p.allocator);
+    p.streams.deinit(p.allocator);
+    p.events.deinit(p.allocator);
+    const allocator = p.allocator;
+    allocator.destroy(p);
+}
+
+fn random(p: *Peer) std.Random {
+    return p.csprng.random();
+}
+
+fn emit(p: *Peer, event: Event) void {
+    // Events are drained by the caller after each call, so this stays small.
+    p.events.append(p.allocator, event) catch {};
+}
+
+pub fn getState(p: *const Peer) State {
+    return p.state;
+}
+
+pub fn iceState(p: *const Peer) ice.State {
+    return p.agent.state;
+}
+
+/// Advertises a local address reachable through `socket` as a host candidate.
+pub fn addHostCandidate(p: *Peer, socket: net.Socket, address: IpAddress) Allocator.Error!void {
+    try p.agent.addHost(socket, address);
+}
+
+/// Writes an offer and starts gathering. Call `writeLocalDescription` later
+/// for a version that includes candidates gathered since.
+pub fn createOffer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
+    if (p.local_kind == .answer or (p.has_remote and p.local_kind == null)) return error.InvalidState;
+    if (p.local_kind == .offer) p.session_version += 1;
+    p.local_kind = .offer;
+    p.agent.setRole(.controlling);
+    try p.agent.gather(now);
+    try p.writeLocalDescription(w);
+}
+
+/// Writes an answer to the remote offer and starts gathering.
+pub fn createAnswer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
+    if (!p.has_remote or p.local_kind == .offer) return error.InvalidState;
+    p.local_kind = .answer;
+    try p.agent.gather(now);
+    try p.writeLocalDescription(w);
+}
+
+pub fn writeLocalDescription(p: *Peer, w: *std.Io.Writer) !void {
+    const kind = p.local_kind orelse return error.InvalidState;
+    const setup: sdp.Setup = if (kind == .offer) .actpass else switch (p.dtls_role.?) {
+        .client => .active,
+        .server => .passive,
+    };
+    const local: sdp.Local = .{
+        .session_id = p.session_id,
+        .session_version = p.session_version,
+        .ice_ufrag = p.agent.localUfrag(),
+        .ice_pwd = p.agent.localPwd(),
+        .ice_lite = p.config.ice.lite,
+        .fingerprint = p.config.certificate.fingerprint,
+        .setup = setup,
+        .mid = if (kind == .answer) p.remote.mid else "0",
+        .sctp_port = p.config.sctp.port,
+        .max_message_size = p.config.max_message_size,
+        .candidates = p.agent.localCandidates(),
+        .end_of_candidates = p.agent.gatheringComplete(),
+        .rejected = if (kind == .answer) p.remote.rejected[0..p.remote.rejected_count] else &.{},
+        .section_index = if (kind == .answer) p.remote.section_index else 0,
+    };
+    try sdp.write(&local, w);
+}
+
+pub const DescriptionKind = enum { offer, answer };
+
+pub const DescriptionError = error{ InvalidState, InvalidSdp, InvalidCredentials, IncompatibleIceLite } ||
+    dtls.Error || Allocator.Error;
+
+pub fn setRemoteDescription(p: *Peer, now: u64, kind: DescriptionKind, text: []const u8) DescriptionError!void {
+    if (p.state == .closed or p.state == .failed) return error.InvalidState;
+    switch (kind) {
+        .offer => if (p.local_kind == .offer) return error.InvalidState,
+        .answer => if (p.local_kind != .offer) return error.InvalidState,
+    }
+
+    const copy = try p.allocator.dupe(u8, text);
+    errdefer p.allocator.free(copy);
+    const remote = try sdp.parse(copy);
+    if (remote.ice_lite and p.config.ice.lite) return error.IncompatibleIceLite;
+
+    const role: dtls.Role = switch (kind) {
+        .offer => switch (remote.setup) {
+            .actpass => p.config.answer_role,
+            .active => .server,
+            .passive => .client,
+        },
+        .answer => switch (remote.setup) {
+            .active => .server,
+            .passive => .client,
+            .actpass => return error.InvalidSdp,
+        },
+    };
+    if (p.dtls_role) |existing| {
+        // Renegotiation may restart ICE but cannot swap the DTLS roles of a live session.
+        if (existing != role) return error.InvalidState;
+    }
+
+    try p.agent.setRemoteCredentials(remote.ice_ufrag, remote.ice_pwd);
+    if (kind == .offer) p.agent.setRole(if (remote.ice_lite) .controlling else .controlled);
+    if (remote.ice_lite) p.agent.setRole(.controlling);
+
+    if (p.remote_text) |old| p.allocator.free(old);
+    p.remote_text = copy;
+    p.remote = remote;
+    p.has_remote = true;
+
+    for (remote.remoteCandidates()) |c| p.agent.addRemoteCandidate(c) catch {};
+    if (remote.end_of_candidates) p.agent.endOfRemoteCandidates();
+
+    if (!p.has_session) {
+        p.dtls_role = role;
+        try p.session.init(p.allocator, p.config.certificate, role, p.random(), p.dtlsMtu());
+        p.has_session = true;
+        p.config.sctp.remote_port = remote.sctp_port;
+        p.assignStreams();
+    }
+    p.session.expectFingerprints(remote.remoteFingerprints());
+
+    if (p.state == .new) {
+        p.state = .connecting;
+        p.connect_deadline = now + @as(u64, p.config.connect_timeout_ms) * ms;
+    }
+    p.advance(now);
+}
+
+fn dtlsMtu(p: *const Peer) u16 {
+    // Leave room for Send indication framing when a TURN relay may carry the traffic.
+    const turn_overhead: u16 = if (p.config.ice.turn_servers.len > 0) 56 else 0;
+    return p.config.mtu - turn_overhead;
+}
+
+/// Adds a remote candidate from a trickled `candidate:` line.
+pub fn addRemoteCandidate(p: *Peer, line: []const u8) !void {
+    const candidate = try sdp.parseCandidate(line);
+    try p.agent.addRemoteCandidate(candidate);
+}
+
+pub fn endOfRemoteCandidates(p: *Peer) void {
+    p.agent.endOfRemoteCandidates();
+}
+
+/// Starts an ICE restart; follow with `createOffer`.
+pub fn restartIce(p: *Peer) void {
+    p.agent.restart();
+}
+
+pub fn remoteMaxMessageSize(p: *const Peer) ?u64 {
+    if (!p.has_remote) return null;
+    return p.remote.max_message_size;
+}
+
+pub fn handleReceive(p: *Peer, now: u64, socket: net.Socket, from: IpAddress, data: []const u8) void {
+    if (p.state == .closed or p.state == .failed or data.len == 0 or data.len > net.max_datagram) return;
+    p.datagrams_received += 1;
+    p.bytes_received += data.len;
+
+    if (p.agent.relayFor(socket, from)) |relay| {
+        if (relay.unwrap(data)) |inner| {
+            p.dispatch(now, socket, relay, inner.peer, inner.data);
+        } else if (stun.parse(data)) |m| {
+            p.agent.handleStun(now, socket, null, from, &m, &p.outbox) catch {};
+        } else |_| {}
+    } else {
+        p.dispatch(now, socket, null, from, data);
+    }
+    p.advance(now);
+}
+
+/// Demultiplexes by first byte (RFC 7983).
+fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: IpAddress, data: []const u8) void {
+    switch (data[0]) {
+        0...3 => {
+            const m = stun.parse(data) catch return;
+            p.agent.handleStun(now, socket, relay, from, &m, &p.outbox) catch {};
+        },
+        20...63 => {
+            if (!p.has_session or !p.agent.canReceiveFrom(socket, relay, from)) return;
+            p.session.feed(now, data) catch return p.fail(.dtls_failed);
+            while (true) {
+                const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);
+                const packet = record orelse break;
+                if (p.has_association) p.association.handlePacket(now, packet) catch {};
+            }
+        },
+        else => {},
+    }
+}
+
+/// Moves the connection forward after any input.
+fn advance(p: *Peer, now: u64) void {
+    while (p.agent.pollEvent()) |event| switch (event) {
+        .candidate => |c| p.emit(.{ .candidate = c }),
+        .gathering_complete => p.emit(.gathering_complete),
+        .state => |s| {
+            p.emit(.{ .ice_state = s });
+            if (s == .failed and p.state != .closed) p.fail(.ice_failed);
+        },
+    };
+    if (p.state == .closed or p.state == .failed or !p.has_session) return;
+
+    if (!p.session.started and p.dtls_role == .client and p.agent.selectedPath() != null) {
+        p.session.start(now) catch return p.fail(.dtls_failed);
+    }
+    switch (p.session.state) {
+        .failed => return p.fail(.dtls_failed),
+        .closed => return p.finish(.closed),
+        .handshaking => {},
+        .connected => if (!p.has_association) {
+            const mtu = @min(p.session.maxPayload(), net.max_datagram);
+            p.association.init(p.allocator, p.random(), p.config.sctp, mtu);
+            p.has_association = true;
+            p.association.connect(now);
+        },
+    }
+}
+
+pub fn timeout(p: *const Peer) ?u64 {
+    if (p.state == .closed or p.state == .failed) return null;
+    var next: ?u64 = null;
+    const candidates = [_]?u64{
+        p.agent.timeout(),
+        if (p.has_session) p.session.timeout() else null,
+        if (p.has_association) p.association.timeout() else null,
+        if (p.state != .connected) p.connect_deadline else null,
+        p.close_deadline,
+    };
+    for (candidates) |c| {
+        const at = c orelse continue;
+        if (next == null or at < next.?) next = at;
+    }
+    return next;
+}
+
+pub fn handleTimeout(p: *Peer, now: u64) void {
+    if (p.state == .closed or p.state == .failed) return;
+    if (p.close_deadline) |at| if (now >= at) return p.abort();
+    if (p.state != .connected) if (p.connect_deadline) |at| if (now >= at) return p.fail(.timeout);
+
+    p.agent.handleTimeout(now, &p.outbox) catch {};
+    if (p.has_session) p.session.handleTimeout(now) catch return p.fail(.dtls_failed);
+    if (p.has_association) p.association.handleTimeout(now);
+    p.advance(now);
+}
+
+/// Writes the next datagram into `buffer` (at least `net.max_datagram`
+/// bytes) and returns where to send it, or null when there is nothing to send.
+pub fn pollTransmit(p: *Peer, now: u64, buffer: []u8) ?net.Transmit {
+    if (p.outbox.pop(buffer)) |t| return p.count(t);
+    if (!p.has_session) return null;
+    const path = p.agent.selectedPath() orelse return null;
+    const headroom = if (path.relay) |relay| relay.headroom(path.remote) else 0;
+
+    var record: [net.max_datagram]u8 = undefined;
+    if (p.session.queue.pop(&record)) |queued| {
+        @memcpy(buffer[headroom..][0..queued.data.len], queued.data);
+        return p.count(frame(path, buffer, queued.data.len));
+    }
+
+    if (!p.has_association or p.session.state != .connected) return null;
+    if (!p.association.wantsToSend()) return null;
+    const packet = p.association.pollPacket(now, &p.plain) orelse return null;
+    const out = buffer[headroom .. buffer.len - 4];
+    const len = p.session.write(packet, out) catch {
+        p.fail(.dtls_failed);
+        return null;
+    };
+    return p.count(frame(path, buffer, len));
+}
+
+/// Adds TURN framing in front of a payload written after the relay's headroom.
+fn frame(path: ice.Path, buffer: []u8, len: usize) net.Transmit {
+    if (path.relay) |relay| {
+        const total = relay.wrap(buffer, len, path.remote);
+        return .{ .socket = path.socket, .to = relay.server.address, .data = buffer[0..total] };
+    }
+    return .{ .socket = path.socket, .to = path.remote, .data = buffer[0..len] };
+}
+
+fn count(p: *Peer, t: net.Transmit) net.Transmit {
+    p.datagrams_sent += 1;
+    p.bytes_sent += t.data.len;
+    return t;
+}
+
+pub fn pollEvent(p: *Peer) ?Event {
+    while (true) {
+        if (p.event_head < p.events.items.len) {
+            const event = p.events.items[p.event_head];
+            p.event_head += 1;
+            return event;
+        }
+        p.events.clearRetainingCapacity();
+        p.event_head = 0;
+        if (!p.has_association) return null;
+
+        const event = p.association.pollEvent() orelse return null;
+        switch (event) {
+            .established => {
+                p.state = .connected;
+                p.connect_deadline = null;
+                p.openChannels();
+                p.emit(.connected);
+            },
+            .message => |m| if (p.handleMessage(m.stream, m.ppid, m.data)) |message| return .{ .message = message },
+            .incoming_reset => |stream| p.handleIncomingReset(stream),
+            .outgoing_reset => |stream| p.handleOutgoingReset(stream),
+            .buffered_amount_low => |stream| if (p.streams.get(stream)) |index| {
+                p.emit(.{ .buffered_amount_low = p.handleOf(index) });
+            },
+            .closed => |reason| {
+                if (p.state == .closing or reason == .shutdown) {
+                    p.finish(.closed);
+                } else {
+                    p.fail(.sctp_failed);
+                }
+            },
+        }
+    }
+}
+
+fn handleOf(p: *const Peer, index: u16) Channel {
+    return .{ .index = index, .generation = p.channels.items[index].generation };
+}
+
+fn slotOf(p: *Peer, ch: Channel) ?*Slot {
+    if (ch.index >= p.channels.items.len) return null;
+    const slot = &p.channels.items[ch.index];
+    if (!slot.used or slot.generation != ch.generation) return null;
+    return slot;
+}
+
+pub fn createChannel(p: *Peer, options: channel.Options) error{ InvalidState, TooManyChannels, StreamInUse, InvalidLabel, OutOfMemory }!Channel {
+    if (p.state == .closing or p.state == .closed or p.state == .failed) return error.InvalidState;
+    if (options.label.len > channel.max_label or options.protocol.len > channel.max_label) return error.InvalidLabel;
+    if (options.id) |id| {
+        if (p.streams.contains(id) or id >= p.config.sctp.max_streams) return error.StreamInUse;
+    }
+
+    const index = p.freeSlotIndex() orelse return error.TooManyChannels;
+    try p.streams.ensureUnusedCapacity(p.allocator, 1);
+    const label = try p.allocator.dupe(u8, options.label);
+    errdefer p.allocator.free(label);
+    const protocol = try p.allocator.dupe(u8, options.protocol);
+    errdefer p.allocator.free(protocol);
+    if (index == p.channels.items.len) try p.channels.append(p.allocator, .{});
+
+    const slot = &p.channels.items[index];
+    slot.* = .{
+        .generation = slot.generation,
+        .used = true,
+        .label = label,
+        .protocol = protocol,
+        .ordered = options.ordered,
+        .max_retransmits = options.max_retransmits,
+        .max_lifetime_ms = options.max_lifetime_ms,
+        .priority = options.priority,
+        .negotiated = options.id != null,
+        .acknowledged = options.id != null,
+    };
+    if (options.id) |id| {
+        slot.stream = id;
+        p.streams.putAssumeCapacity(id, index);
+    } else if (p.dtls_role != null) {
+        p.assignStream(index);
+    }
+    if (p.state == .connected) p.openChannels();
+    return p.handleOf(index);
+}
+
+fn freeSlotIndex(p: *const Peer) ?u16 {
+    for (p.channels.items, 0..) |slot, i| {
+        if (!slot.used) return @intCast(i);
+    }
+    if (p.channels.items.len >= p.config.max_channels) return null;
+    return @intCast(p.channels.items.len);
+}
+
+fn freeSlot(p: *Peer, slot: *Slot) void {
+    if (!slot.used) return;
+    p.allocator.free(slot.label);
+    p.allocator.free(slot.protocol);
+    if (slot.stream) |stream| _ = p.streams.swapRemove(stream);
+    slot.* = .{ .generation = slot.generation +% 1 };
+}
+
+fn assignStreams(p: *Peer) void {
+    for (p.channels.items, 0..) |slot, i| {
+        if (slot.used and slot.stream == null) p.assignStream(@intCast(i));
+    }
+}
+
+/// The DTLS client takes even stream ids and the server odd ones (RFC 8832 section 6).
+fn assignStream(p: *Peer, index: u16) void {
+    const parity: u16 = if (p.dtls_role.? == .client) 0 else 1;
+    const limit = if (p.has_association and p.association.outbound_streams > 0) p.association.outbound_streams else p.config.sctp.max_streams;
+    var id = parity;
+    while (id < limit) : (id += 2) {
+        if (p.streams.contains(id)) continue;
+        p.streams.putAssumeCapacity(id, index);
+        p.channels.items[index].stream = id;
+        return;
+    }
+}
+
+fn openChannels(p: *Peer) void {
+    for (p.channels.items, 0..) |*slot, i| {
+        if (!slot.used or slot.state != .connecting) continue;
+        const stream = slot.stream orelse continue;
+        if (stream >= p.association.outbound_streams) {
+            p.closeSlot(@intCast(i));
+            continue;
+        }
+        if (!slot.negotiated) {
+            var buffer: [12 + 2 * channel.max_label]u8 = undefined;
+            const options: channel.Options = .{
+                .label = slot.label,
+                .protocol = slot.protocol,
+                .ordered = slot.ordered,
+                .max_retransmits = slot.max_retransmits,
+                .max_lifetime_ms = slot.max_lifetime_ms,
+                .priority = slot.priority,
+            };
+            const open = channel.encodeOpen(&options, &buffer) catch unreachable;
+            // DCEP messages are always ordered and reliable (RFC 8832 section 6).
+            p.association.send(stream, channel.ppid.dcep, open, .{}) catch {
+                p.closeSlot(@intCast(i));
+                continue;
+            };
+        }
+        // Like browsers, the opener may send as soon as the OPEN is queued.
+        slot.state = .open;
+        p.emit(.{ .channel_open = p.handleOf(@intCast(i)) });
+    }
+}
+
+fn handleMessage(p: *Peer, stream: u16, ppid: u32, data: []const u8) ?Message {
+    if (ppid == channel.ppid.dcep) {
+        p.handleDcep(stream, data);
+        return null;
+    }
+    const index = p.streams.get(stream) orelse return null;
+    const slot = &p.channels.items[index];
+    if (slot.state != .open and slot.state != .closing) return null;
+    slot.acknowledged = true;
+    return switch (ppid) {
+        channel.ppid.binary => .{ .channel = p.handleOf(index), .binary = true, .data = data },
+        channel.ppid.string => .{ .channel = p.handleOf(index), .binary = false, .data = data },
+        channel.ppid.binary_empty => .{ .channel = p.handleOf(index), .binary = true, .data = &.{} },
+        channel.ppid.string_empty => .{ .channel = p.handleOf(index), .binary = false, .data = &.{} },
+        else => null,
+    };
+}
+
+fn handleDcep(p: *Peer, stream: u16, data: []const u8) void {
+    if (channel.isAck(data)) {
+        const index = p.streams.get(stream) orelse return;
+        p.channels.items[index].acknowledged = true;
+        return;
+    }
+    const open = channel.parseOpen(data) catch return;
+
+    // The remote must use its own parity and a free stream; otherwise no ACK (RFC 8832 section 6).
+    const remote_parity: u16 = if (p.dtls_role.? == .client) 1 else 0;
+    if (stream % 2 != remote_parity or p.streams.contains(stream)) return;
+
+    const index = p.freeSlotIndex() orelse {
+        p.association.resetStream(stream) catch {};
+        return;
+    };
+    p.streams.ensureUnusedCapacity(p.allocator, 1) catch return;
+    const label = p.allocator.dupe(u8, open.label) catch return;
+    const protocol = p.allocator.dupe(u8, open.protocol) catch {
+        p.allocator.free(label);
+        return;
+    };
+    if (index == p.channels.items.len) p.channels.append(p.allocator, .{}) catch {
+        p.allocator.free(label);
+        p.allocator.free(protocol);
+        return;
+    };
+    const slot = &p.channels.items[index];
+    slot.* = .{
+        .generation = slot.generation,
+        .used = true,
+        .stream = stream,
+        .label = label,
+        .protocol = protocol,
+        .ordered = open.ordered,
+        .max_retransmits = open.max_retransmits,
+        .max_lifetime_ms = open.max_lifetime_ms,
+        .priority = open.priority,
+        .state = .open,
+        .acknowledged = true,
+    };
+    p.streams.putAssumeCapacity(stream, index);
+    p.association.send(stream, channel.ppid.dcep, &channel.ack, .{}) catch {};
+    p.emit(.{ .channel_open = p.handleOf(index) });
+}
+
+fn handleIncomingReset(p: *Peer, stream: u16) void {
+    const index = p.streams.get(stream) orelse return;
+    const slot = &p.channels.items[index];
+    slot.reset_in = true;
+    if (!slot.reset_out and slot.state != .closing) {
+        slot.state = .closing;
+        p.association.resetStream(stream) catch {};
+    }
+    p.checkClosed(index);
+}
+
+fn handleOutgoingReset(p: *Peer, stream: u16) void {
+    const index = p.streams.get(stream) orelse return;
+    const slot = &p.channels.items[index];
+    slot.reset_out = true;
+    // Without RE-CONFIG support the remote can never reset back.
+    if (!p.association.reconfig) slot.reset_in = true;
+    p.checkClosed(index);
+}
+
+fn checkClosed(p: *Peer, index: u16) void {
+    const slot = &p.channels.items[index];
+    if (!slot.reset_in or !slot.reset_out) return;
+    p.closeSlot(index);
+}
+
+fn closeSlot(p: *Peer, index: u16) void {
+    const slot = &p.channels.items[index];
+    const handle = p.handleOf(index);
+    const was_open = slot.state == .open or slot.state == .closing;
+    p.freeSlot(slot);
+    if (was_open) p.emit(.{ .channel_closed = handle });
+}
+
+pub fn send(p: *Peer, ch: Channel, data: []const u8, binary: bool) SendError!void {
+    const slot = p.slotOf(ch) orelse return error.InvalidState;
+    if (slot.state != .open or p.state != .connected) return error.InvalidState;
+    const limit = p.remote.max_message_size;
+    if (limit != 0 and data.len > limit) return error.MessageTooLarge;
+    if (data.len > p.config.sctp.send_buffer) return error.MessageTooLarge;
+
+    // SCTP cannot carry empty messages, so they travel as one zero byte (RFC 8831 section 6.6).
+    const ppid = if (binary)
+        (if (data.len == 0) channel.ppid.binary_empty else channel.ppid.binary)
+    else
+        (if (data.len == 0) channel.ppid.string_empty else channel.ppid.string);
+    const payload: []const u8 = if (data.len == 0) &.{0} else data;
+
+    p.association.send(slot.stream.?, ppid, payload, .{
+        .unordered = !slot.ordered and slot.acknowledged,
+        .max_retransmits = slot.max_retransmits,
+        .lifetime_ms = if (slot.max_lifetime_ms) |l| l else null,
+    }) catch |err| return switch (err) {
+        error.WouldBlock => error.WouldBlock,
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidState, error.InvalidStream => error.InvalidState,
+    };
+}
+
+/// Closes a channel: queued messages are sent, then its stream is reset.
+/// `channel_closed` follows once the remote has reset its side too.
+pub fn closeChannel(p: *Peer, ch: Channel) void {
+    const slot = p.slotOf(ch) orelse return;
+    switch (slot.state) {
+        .closing, .closed => return,
+        .connecting => {
+            if (!p.has_association or !p.association.isEstablished()) return p.closeSlot(ch.index);
+        },
+        .open => {},
+    }
+    slot.state = .closing;
+    const stream = slot.stream orelse return p.closeSlot(ch.index);
+    p.association.resetStream(stream) catch {};
+}
+
+pub fn channelInfo(p: *Peer, ch: Channel) ?ChannelInfo {
+    const slot = p.slotOf(ch) orelse return null;
+    return .{
+        .label = slot.label,
+        .protocol = slot.protocol,
+        .ordered = slot.ordered,
+        .max_retransmits = slot.max_retransmits,
+        .max_lifetime_ms = slot.max_lifetime_ms,
+        .stream = slot.stream,
+        .state = slot.state,
+    };
+}
+
+/// Bytes accepted by `send` on this channel but not yet transmitted.
+pub fn bufferedAmount(p: *Peer, ch: Channel) usize {
+    const slot = p.slotOf(ch) orelse return 0;
+    if (!p.has_association) return 0;
+    return p.association.bufferedAmount(slot.stream orelse return 0);
+}
+
+pub fn setBufferedAmountLowThreshold(p: *Peer, ch: Channel, threshold: usize) Allocator.Error!void {
+    const slot = p.slotOf(ch) orelse return;
+    if (!p.has_association) return;
+    try p.association.setBufferedAmountLowThreshold(slot.stream orelse return, threshold);
+}
+
+/// Closes gracefully: SCTP shuts down after queued data is delivered, then
+/// DTLS sends close_notify. Falls back to `abort` after `close_timeout_ms`.
+pub fn close(p: *Peer, now: u64) void {
+    switch (p.state) {
+        .closing, .closed, .failed => return,
+        .connected => {
+            p.state = .closing;
+            p.close_deadline = now + @as(u64, p.config.close_timeout_ms) * ms;
+            p.association.shutdown();
+        },
+        else => p.abort(),
+    }
+}
+
+/// Closes immediately, telling the remote with SCTP ABORT and DTLS close_notify.
+pub fn abort(p: *Peer) void {
+    if (p.state == .closed or p.state == .failed) return;
+    if (p.has_association) p.association.abort();
+    p.finish(.closed);
+}
+
+fn fail(p: *Peer, reason: CloseReason) void {
+    if (p.state == .closed or p.state == .failed) return;
+    if (p.has_association) p.association.abort();
+    p.shutdownTransport();
+    p.state = .failed;
+    p.emit(.{ .closed = reason });
+}
+
+fn finish(p: *Peer, reason: CloseReason) void {
+    if (p.state == .closed or p.state == .failed) return;
+    p.shutdownTransport();
+    p.state = .closed;
+    p.emit(.{ .closed = reason });
+}
+
+fn shutdownTransport(p: *Peer) void {
+    if (p.has_association) {
+        // Flush what SCTP still has queued (ABORT, SHUTDOWN COMPLETE) before close_notify.
+        var buffer: [net.max_datagram]u8 = undefined;
+        while (p.pollTransmitForClose(&buffer)) {}
+    }
+    if (p.has_session) {
+        p.session.close();
+        if (p.agent.selectedPath()) |path| {
+            var record: [net.max_datagram]u8 = undefined;
+            while (p.session.queue.pop(&record)) |queued| {
+                p.outbox.push(p.allocator, path.socket, path.remote, queued.data) catch break;
+            }
+        }
+    }
+    p.agent.close(&p.outbox);
+    p.close_deadline = null;
+    p.connect_deadline = null;
+    for (p.channels.items, 0..) |slot, i| {
+        if (slot.used and (slot.state == .open or slot.state == .closing)) p.emit(.{ .channel_closed = p.handleOf(@intCast(i)) });
+    }
+}
+
+fn pollTransmitForClose(p: *Peer, buffer: []u8) bool {
+    if (!p.has_session or p.session.state != .connected) return false;
+    const path = p.agent.selectedPath() orelse return false;
+    if (path.relay != null) return false;
+    const packet = p.association.pollPacket(p.association.now, &p.plain) orelse return false;
+    const len = p.session.write(packet, buffer) catch return false;
+    p.outbox.push(p.allocator, path.socket, path.remote, buffer[0..len]) catch return false;
+    return true;
+}
+
+pub fn stats(p: *const Peer) Stats {
+    const sender = if (p.has_association) (if (p.association.sender) |*s| s else null) else null;
+    return .{
+        .state = p.state,
+        .ice_state = p.agent.state,
+        .selected_remote = if (p.agent.selectedPath()) |path| path.remote else null,
+        .datagrams_sent = p.datagrams_sent,
+        .datagrams_received = p.datagrams_received,
+        .bytes_sent = p.bytes_sent,
+        .bytes_received = p.bytes_received,
+        .smoothed_rtt_ns = if (sender) |s| s.srtt else null,
+        .congestion_window = if (sender) |s| s.cwnd else 0,
+        .bytes_in_flight = if (sender) |s| s.flight_size else 0,
+    };
+}

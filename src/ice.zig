@@ -121,6 +121,8 @@ const Pair = struct {
     /// asked to nominate this pair, which takes effect once a check succeeds.
     nominate: bool = false,
     nominated: bool = false,
+    /// The peer proved it holds the credentials on this pair.
+    authenticated: bool = false,
     attempts: u8 = 0,
     transaction: stun.TransactionId = undefined,
     retransmit_at: u64 = 0,
@@ -273,7 +275,7 @@ pub const Agent = struct {
         if (previous) |p| {
             // Keep the old path usable through the restart as an unconfirmed remote.
             a.remote.appendAssumeCapacity(previous_remote.?);
-            a.pairs.appendAssumeCapacity(.{ .base = p.base, .remote = 0, .priority = p.priority, .state = .succeeded });
+            a.pairs.appendAssumeCapacity(.{ .base = p.base, .remote = 0, .priority = p.priority, .state = .succeeded, .authenticated = true });
             a.selected = 0;
         }
     }
@@ -424,6 +426,17 @@ pub const Agent = struct {
         return .{ .socket = base.socket, .remote = a.remote.items[p.remote].address, .relay = base.relay };
     }
 
+    /// Whether non-STUN traffic from `from` may be accepted: only addresses that
+    /// proved knowledge of the ICE credentials, so a spoofed source cannot make
+    /// DTLS answer it with a larger flight.
+    pub fn canReceiveFrom(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
+        const base = a.baseIndex(socket, relay) orelse return false;
+        for (a.pairs.items) |p| {
+            if (p.base == base and p.authenticated and a.remote.items[p.remote].address.eql(&from)) return true;
+        }
+        return false;
+    }
+
     /// Finds the relayed base whose TURN client owns `socket`.
     pub fn relayFor(a: *const Agent, socket: net.Socket, from: IpAddress) ?*turn.Client {
         for (a.relays.items) |relay| {
@@ -528,6 +541,7 @@ pub const Agent = struct {
         try a.addPair(base, remote);
         const index = a.findPair(base, remote) orelse return;
         const pair = &a.pairs.items[index];
+        pair.authenticated = true;
 
         if (a.config.lite) {
             // A lite agent never checks, so an authenticated request is what validates the pair.
@@ -655,6 +669,7 @@ pub const Agent = struct {
         }
 
         pair.state = .succeeded;
+        pair.authenticated = true;
         a.last_response = now;
         const sent_nomination = pair.nominate;
         if (a.role == .controlling) {
