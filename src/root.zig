@@ -7,4 +7,7 @@ test {
     _ = @import("ice.zig");
     _ = @import("turn.zig");
     _ = @import("dtls.zig");
+    _ = @import("sctp/chunk.zig");
+    _ = @import("sctp/inbound.zig");
+    _ = @import("sctp/tests.zig");
 }

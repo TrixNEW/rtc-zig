@@ -1,0 +1,548 @@
+//! Incoming side of an association: TSN tracking for SACKs, fragment
+//! reassembly, per-stream ordering, and FORWARD-TSN handling. Memory held
+//! for undelivered data is bounded by the advertised receive window.
+
+const std = @import("std");
+const chunk = @import("chunk.zig");
+const Allocator = std.mem.Allocator;
+
+const before = chunk.before;
+const atOrBefore = chunk.atOrBefore;
+
+/// Largest TSN distance accepted ahead of the cumulative ack point.
+const max_tsn_window = 1 << 16;
+const max_ranges = 128;
+const max_duplicates = 16;
+
+const Range = struct { start: u32, end: u32 };
+
+const Fragment = struct {
+    tsn: u32,
+    stream: u16,
+    ssn: u16,
+    ppid: u32,
+    flags: chunk.DataFlags,
+    data: []u8,
+};
+
+const Pending = struct {
+    ssn: u16,
+    ppid: u32,
+    data: []u8,
+};
+
+const Stream = struct {
+    next_ssn: u16 = 0,
+    /// Complete ordered messages waiting for an earlier SSN, sorted by SSN.
+    pending: std.ArrayList(Pending) = .empty,
+};
+
+pub const Delivery = struct {
+    stream: u16,
+    ppid: u32,
+    data: []const u8,
+};
+
+pub const Outcome = enum { accepted, duplicate, dropped };
+
+pub const Receiver = struct {
+    allocator: Allocator,
+    cumulative_tsn: u32,
+    ranges: std.ArrayList(Range) = .empty,
+    duplicates: [max_duplicates]u32 = undefined,
+    duplicate_count: u8 = 0,
+    fragments: std.ArrayList(Fragment) = .empty,
+    streams: std.array_hash_map.Auto(u16, Stream) = .empty,
+    /// Bytes held in fragments and pending messages.
+    held: usize = 0,
+    limit: usize,
+
+    /// Messages ready for the application, stored back to back.
+    ready: std.ArrayList(Ready) = .empty,
+    ready_bytes: std.ArrayList(u8) = .empty,
+    ready_head: usize = 0,
+
+    /// Streams under a deferred incoming reset (RFC 6525 section 5.2.2), and
+    /// chunks for them beyond the sender's last TSN, replayed after the reset.
+    deferred_last_tsn: ?u32 = null,
+    deferred_streams: std.ArrayList(u16) = .empty,
+    deferred_chunks: std.ArrayList(Fragment) = .empty,
+
+    const Ready = struct { stream: u16, ppid: u32, offset: usize, len: usize };
+
+    pub fn init(allocator: Allocator, peer_initial_tsn: u32, limit: usize) Receiver {
+        return .{ .allocator = allocator, .cumulative_tsn = peer_initial_tsn -% 1, .limit = limit };
+    }
+
+    pub fn deinit(r: *Receiver) void {
+        for (r.fragments.items) |f| r.allocator.free(f.data);
+        r.fragments.deinit(r.allocator);
+        for (r.deferred_chunks.items) |f| r.allocator.free(f.data);
+        r.deferred_chunks.deinit(r.allocator);
+        r.deferred_streams.deinit(r.allocator);
+        for (r.streams.values()) |*st| {
+            for (st.pending.items) |p| r.allocator.free(p.data);
+            st.pending.deinit(r.allocator);
+        }
+        r.streams.deinit(r.allocator);
+        r.ranges.deinit(r.allocator);
+        r.ready.deinit(r.allocator);
+        r.ready_bytes.deinit(r.allocator);
+    }
+
+    /// Advertised receive window.
+    pub fn window(r: *const Receiver) u32 {
+        const used = r.held + r.ready_bytes.items.len;
+        return @intCast(@min(r.limit -| used, std.math.maxInt(u32)));
+    }
+
+    pub fn hasGaps(r: *const Receiver) bool {
+        return r.ranges.items.len > 0;
+    }
+
+    pub fn pollDelivery(r: *Receiver) ?Delivery {
+        if (r.ready_head == r.ready.items.len) {
+            r.ready.clearRetainingCapacity();
+            r.ready_bytes.clearRetainingCapacity();
+            r.ready_head = 0;
+            return null;
+        }
+        const entry = r.ready.items[r.ready_head];
+        r.ready_head += 1;
+        return .{ .stream = entry.stream, .ppid = entry.ppid, .data = r.ready_bytes.items[entry.offset..][0..entry.len] };
+    }
+
+    fn deliver(r: *Receiver, stream: u16, ppid: u32, parts: []const []const u8) Allocator.Error!void {
+        var len: usize = 0;
+        for (parts) |p| len += p.len;
+        try r.ready.ensureUnusedCapacity(r.allocator, 1);
+        try r.ready_bytes.ensureUnusedCapacity(r.allocator, len);
+        const offset = r.ready_bytes.items.len;
+        for (parts) |p| r.ready_bytes.appendSliceAssumeCapacity(p);
+        r.ready.appendAssumeCapacity(.{ .stream = stream, .ppid = ppid, .offset = offset, .len = len });
+    }
+
+    fn recordDuplicate(r: *Receiver, tsn: u32) void {
+        if (r.duplicate_count < max_duplicates) {
+            r.duplicates[r.duplicate_count] = tsn;
+            r.duplicate_count += 1;
+        }
+    }
+
+    fn seen(r: *const Receiver, tsn: u32) bool {
+        if (atOrBefore(tsn, r.cumulative_tsn)) return true;
+        for (r.ranges.items) |range| {
+            if (atOrBefore(range.start, tsn) and atOrBefore(tsn, range.end)) return true;
+        }
+        return false;
+    }
+
+    /// Records `tsn` as received. Fails when tracking it would exceed the gap limit.
+    fn record(r: *Receiver, tsn: u32) error{ OutOfMemory, Full }!void {
+        var index: usize = 0;
+        while (index < r.ranges.items.len and before(r.ranges.items[index].end, tsn)) index += 1;
+
+        const extends_previous = index > 0 and r.ranges.items[index - 1].end +% 1 == tsn;
+        const extends_next = index < r.ranges.items.len and r.ranges.items[index].start == tsn +% 1;
+        if (extends_previous and extends_next) {
+            r.ranges.items[index - 1].end = r.ranges.items[index].end;
+            _ = r.ranges.orderedRemove(index);
+        } else if (extends_previous) {
+            r.ranges.items[index - 1].end = tsn;
+        } else if (extends_next) {
+            r.ranges.items[index].start = tsn;
+        } else {
+            if (r.ranges.items.len == max_ranges) return error.Full;
+            try r.ranges.insert(r.allocator, index, .{ .start = tsn, .end = tsn });
+        }
+        r.advance();
+    }
+
+    fn advance(r: *Receiver) void {
+        while (r.ranges.items.len > 0 and r.ranges.items[0].start == r.cumulative_tsn +% 1) {
+            r.cumulative_tsn = r.ranges.items[0].end;
+            _ = r.ranges.orderedRemove(0);
+        }
+    }
+
+    pub fn receive(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
+        const tsn = data.tsn;
+        if (r.seen(tsn)) {
+            r.recordDuplicate(tsn);
+            return .duplicate;
+        }
+        if (tsn -% r.cumulative_tsn > max_tsn_window) return .dropped;
+        // When the window is exhausted, only the chunk that advances the
+        // cumulative ack is taken, so delivery can always make progress.
+        if (r.window() < data.payload.len and tsn != r.cumulative_tsn +% 1) return .dropped;
+
+        r.record(tsn) catch |err| switch (err) {
+            error.Full => return .dropped,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+
+        if (r.isDeferred(data.stream, tsn)) {
+            const copy = try r.allocator.dupe(u8, data.payload);
+            errdefer r.allocator.free(copy);
+            try r.deferred_chunks.append(r.allocator, .{
+                .tsn = tsn,
+                .stream = data.stream,
+                .ssn = data.ssn,
+                .ppid = data.ppid,
+                .flags = data.flags,
+                .data = copy,
+            });
+            r.held += copy.len;
+            return .accepted;
+        }
+        try r.process(data);
+        return .accepted;
+    }
+
+    fn isDeferred(r: *const Receiver, stream: u16, tsn: u32) bool {
+        const last = r.deferred_last_tsn orelse return false;
+        if (!before(last, tsn)) return false;
+        if (r.deferred_streams.items.len == 0) return true;
+        return std.mem.indexOfScalar(u16, r.deferred_streams.items, stream) != null;
+    }
+
+    fn process(r: *Receiver, data: chunk.Data) Allocator.Error!void {
+        if (data.flags.begin and data.flags.end) {
+            if (data.flags.unordered) return r.deliver(data.stream, data.ppid, &.{data.payload});
+            return r.ordered(data.stream, data.ssn, data.ppid, &.{data.payload});
+        }
+
+        const copy = try r.allocator.dupe(u8, data.payload);
+        errdefer r.allocator.free(copy);
+        var index: usize = 0;
+        while (index < r.fragments.items.len and before(r.fragments.items[index].tsn, data.tsn)) index += 1;
+        try r.fragments.insert(r.allocator, index, .{
+            .tsn = data.tsn,
+            .stream = data.stream,
+            .ssn = data.ssn,
+            .ppid = data.ppid,
+            .flags = data.flags,
+            .data = copy,
+        });
+        r.held += copy.len;
+        try r.reassemble(index);
+    }
+
+    /// Completes the message around fragment `index` if every piece is present.
+    fn reassemble(r: *Receiver, index: usize) Allocator.Error!void {
+        const items = r.fragments.items;
+        const f = items[index];
+
+        var first = index;
+        while (!items[first].flags.begin) {
+            if (first == 0) return;
+            const prev = items[first - 1];
+            if (prev.tsn +% 1 != items[first].tsn or !sameMessage(prev, f)) return;
+            first -= 1;
+        }
+        var last = index;
+        while (!items[last].flags.end) {
+            if (last + 1 == items.len) return;
+            const next = items[last + 1];
+            if (items[last].tsn +% 1 != next.tsn or !sameMessage(next, f)) return;
+            last += 1;
+        }
+
+        var parts_buffer: [64][]const u8 = undefined;
+        const count = last - first + 1;
+        var assembled: ?[]u8 = null;
+        defer if (assembled) |a| r.allocator.free(a);
+        const parts: []const []const u8 = if (count <= parts_buffer.len) blk: {
+            for (items[first .. last + 1], 0..) |p, i| parts_buffer[i] = p.data;
+            break :blk parts_buffer[0..count];
+        } else blk: {
+            var len: usize = 0;
+            for (items[first .. last + 1]) |p| len += p.data.len;
+            const joined = try r.allocator.alloc(u8, len);
+            assembled = joined;
+            var at: usize = 0;
+            for (items[first .. last + 1]) |p| {
+                @memcpy(joined[at..][0..p.data.len], p.data);
+                at += p.data.len;
+            }
+            parts_buffer[0] = joined;
+            break :blk parts_buffer[0..1];
+        };
+
+        if (f.flags.unordered) {
+            try r.deliver(f.stream, items[first].ppid, parts);
+        } else {
+            try r.ordered(f.stream, f.ssn, items[first].ppid, parts);
+        }
+        r.removeFragments(first, last + 1);
+    }
+
+    fn sameMessage(a: Fragment, b: Fragment) bool {
+        return a.stream == b.stream and a.flags.unordered == b.flags.unordered and
+            (a.flags.unordered or a.ssn == b.ssn);
+    }
+
+    fn removeFragments(r: *Receiver, start: usize, end: usize) void {
+        for (r.fragments.items[start..end]) |p| {
+            r.held -= p.data.len;
+            r.allocator.free(p.data);
+        }
+        r.fragments.replaceRangeAssumeCapacity(start, end - start, &.{});
+    }
+
+    fn ordered(r: *Receiver, id: u16, ssn: u16, ppid: u32, parts: []const []const u8) Allocator.Error!void {
+        const entry = try r.streams.getOrPut(r.allocator, id);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const st = entry.value_ptr;
+
+        if (ssn == st.next_ssn) {
+            try r.deliver(id, ppid, parts);
+            st.next_ssn +%= 1;
+            return r.flushPending(id, st);
+        }
+        // An SSN behind the expected one belongs to a message skipped by FORWARD-TSN.
+        if (before(ssn, st.next_ssn)) return;
+
+        var len: usize = 0;
+        for (parts) |p| len += p.len;
+        const copy = try r.allocator.alloc(u8, len);
+        errdefer r.allocator.free(copy);
+        var at: usize = 0;
+        for (parts) |p| {
+            @memcpy(copy[at..][0..p.len], p);
+            at += p.len;
+        }
+        var index: usize = 0;
+        while (index < st.pending.items.len and before(st.pending.items[index].ssn, ssn)) index += 1;
+        if (index < st.pending.items.len and st.pending.items[index].ssn == ssn) {
+            r.allocator.free(copy);
+            return;
+        }
+        try st.pending.insert(r.allocator, index, .{ .ssn = ssn, .ppid = ppid, .data = copy });
+        r.held += len;
+    }
+
+    fn flushPending(r: *Receiver, id: u16, st: *Stream) Allocator.Error!void {
+        while (st.pending.items.len > 0 and st.pending.items[0].ssn == st.next_ssn) {
+            const p = st.pending.items[0];
+            try r.deliver(id, p.ppid, &.{p.data});
+            _ = st.pending.orderedRemove(0);
+            r.held -= p.data.len;
+            r.allocator.free(p.data);
+            st.next_ssn +%= 1;
+        }
+    }
+
+    /// Applies FORWARD-TSN (RFC 3758 section 3.6).
+    pub fn forward(r: *Receiver, f: *const chunk.ForwardTsn) Allocator.Error!void {
+        const new_cum = f.new_cumulative_tsn;
+        if (!before(r.cumulative_tsn, new_cum)) return;
+        if (new_cum -% r.cumulative_tsn > max_tsn_window) return;
+
+        while (r.ranges.items.len > 0 and atOrBefore(r.ranges.items[0].start, new_cum)) {
+            if (before(new_cum, r.ranges.items[0].end)) {
+                r.ranges.items[0].start = new_cum +% 1;
+                break;
+            }
+            _ = r.ranges.orderedRemove(0);
+        }
+        r.cumulative_tsn = new_cum;
+        r.advance();
+
+        var end: usize = 0;
+        while (end < r.fragments.items.len and atOrBefore(r.fragments.items[end].tsn, new_cum)) end += 1;
+        r.removeFragments(0, end);
+
+        for (0..f.streams.len / 4) |i| {
+            const e = f.entry(i);
+            const st = r.streams.getPtr(e.stream) orelse {
+                const entry = try r.streams.getOrPut(r.allocator, e.stream);
+                entry.value_ptr.* = .{ .next_ssn = e.ssn +% 1 };
+                continue;
+            };
+            if (before(e.ssn, st.next_ssn)) continue;
+            // Complete messages up to the skipped SSN are still delivered, in order.
+            while (st.pending.items.len > 0 and atOrBefore(st.pending.items[0].ssn, e.ssn)) {
+                const p = st.pending.orderedRemove(0);
+                try r.deliver(e.stream, p.ppid, &.{p.data});
+                r.held -= p.data.len;
+                r.allocator.free(p.data);
+            }
+            st.next_ssn = e.ssn +% 1;
+            try r.flushPending(e.stream, st);
+        }
+        try r.completeDeferred();
+    }
+
+    /// Starts an incoming stream reset once every TSN up to `last_tsn` has
+    /// arrived. Returns true if it was applied immediately.
+    pub fn requestReset(r: *Receiver, last_tsn: u32, streams: []const u16) Allocator.Error!bool {
+        if (atOrBefore(last_tsn, r.cumulative_tsn)) {
+            try r.applyReset(streams);
+            return true;
+        }
+        if (r.deferred_last_tsn == null) {
+            r.deferred_streams.clearRetainingCapacity();
+            try r.deferred_streams.appendSlice(r.allocator, streams);
+            r.deferred_last_tsn = last_tsn;
+        }
+        return false;
+    }
+
+    pub fn deferredResetDone(r: *const Receiver) bool {
+        return r.deferred_last_tsn == null;
+    }
+
+    /// Called after the cumulative TSN moves to finish a deferred reset.
+    pub fn completeDeferred(r: *Receiver) Allocator.Error!void {
+        const last = r.deferred_last_tsn orelse return;
+        if (before(r.cumulative_tsn, last)) return;
+        r.deferred_last_tsn = null;
+        try r.applyReset(r.deferred_streams.items);
+
+        const replay = try r.deferred_chunks.toOwnedSlice(r.allocator);
+        defer r.allocator.free(replay);
+        std.mem.sort(Fragment, replay, {}, struct {
+            fn lessThan(_: void, a: Fragment, b: Fragment) bool {
+                return before(a.tsn, b.tsn);
+            }
+        }.lessThan);
+        for (replay) |f| {
+            defer r.allocator.free(f.data);
+            r.held -= f.data.len;
+            try r.process(.{ .flags = f.flags, .tsn = f.tsn, .stream = f.stream, .ssn = f.ssn, .ppid = f.ppid, .payload = f.data });
+        }
+    }
+
+    fn applyReset(r: *Receiver, streams: []const u16) Allocator.Error!void {
+        if (streams.len == 0) {
+            for (r.streams.values()) |*st| r.clearStream(st);
+            return;
+        }
+        for (streams) |id| {
+            if (r.streams.getPtr(id)) |st| r.clearStream(st);
+        }
+    }
+
+    fn clearStream(r: *Receiver, st: *Stream) void {
+        for (st.pending.items) |p| {
+            r.held -= p.data.len;
+            r.allocator.free(p.data);
+        }
+        st.pending.clearRetainingCapacity();
+        st.next_ssn = 0;
+    }
+
+    /// Writes a SACK chunk and clears the duplicate list.
+    pub fn writeSack(r: *Receiver, w: *chunk.Writer) bool {
+        var gaps: usize = 0;
+        for (r.ranges.items) |range| {
+            if (range.end -% r.cumulative_tsn > std.math.maxInt(u16)) break;
+            gaps += 1;
+        }
+        const room = (w.remaining() -| 16) / 4;
+        gaps = @min(gaps, room);
+        const dups = @min(r.duplicate_count, room - gaps);
+
+        const value = w.chunk(.sack, 0, 12 + (gaps + dups) * 4) orelse return false;
+        std.mem.writeInt(u32, value[0..4], r.cumulative_tsn, .big);
+        std.mem.writeInt(u32, value[4..8], r.window(), .big);
+        std.mem.writeInt(u16, value[8..10], @intCast(gaps), .big);
+        std.mem.writeInt(u16, value[10..12], @intCast(dups), .big);
+        for (r.ranges.items[0..gaps], 0..) |range, i| {
+            std.mem.writeInt(u16, value[12 + i * 4 ..][0..2], @intCast(range.start -% r.cumulative_tsn), .big);
+            std.mem.writeInt(u16, value[14 + i * 4 ..][0..2], @intCast(range.end -% r.cumulative_tsn), .big);
+        }
+        for (r.duplicates[0..dups], 0..) |tsn, i| {
+            std.mem.writeInt(u32, value[12 + (gaps + i) * 4 ..][0..4], tsn, .big);
+        }
+        r.duplicate_count = 0;
+        return true;
+    }
+};
+
+const testing = std.testing;
+
+fn dataChunk(tsn: u32, ssn: u16, flags: chunk.DataFlags, payload: []const u8) chunk.Data {
+    return .{ .flags = flags, .tsn = tsn, .stream = 1, .ssn = ssn, .ppid = 53, .payload = payload };
+}
+
+const whole: chunk.DataFlags = .{ .begin = true, .end = true };
+
+test "orders messages and reports gaps across TSN wraparound" {
+    var r = Receiver.init(testing.allocator, 0xFFFF_FFFE, 1 << 20);
+    defer r.deinit();
+
+    try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(0xFFFF_FFFF, 1, whole, "b")));
+    try testing.expect(r.pollDelivery() == null);
+    try testing.expect(r.hasGaps());
+    try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(0xFFFF_FFFE, 0, whole, "a")));
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), r.cumulative_tsn);
+    try testing.expectEqualStrings("a", r.pollDelivery().?.data);
+    try testing.expectEqualStrings("b", r.pollDelivery().?.data);
+    try testing.expect(r.pollDelivery() == null);
+
+    try testing.expectEqual(Outcome.duplicate, try r.receive(dataChunk(0xFFFF_FFFE, 0, whole, "a")));
+    try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(2, 3, whole, "d")));
+    var buffer: [128]u8 = undefined;
+    var w: chunk.Writer = .init(&buffer, .{ .source_port = 1, .destination_port = 1, .verification_tag = 1 });
+    try testing.expect(r.writeSack(&w));
+    var it: chunk.Iterator = .{ .bytes = w.finish()[chunk.common_header_len..] };
+    const sack = try chunk.Sack.parse((try it.next()).?);
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), sack.cumulative_tsn);
+    try testing.expectEqual(@as(usize, 1), sack.gapCount());
+    try testing.expectEqual(chunk.GapBlock{ .start = 3, .end = 3 }, sack.gap(0));
+    try testing.expectEqual(@as(u16, 1), sack.duplicates);
+}
+
+test "reassembles fragments out of order" {
+    var r = Receiver.init(testing.allocator, 10, 1 << 20);
+    defer r.deinit();
+    _ = try r.receive(dataChunk(12, 0, .{ .end = true }, "lo"));
+    _ = try r.receive(dataChunk(10, 0, .{ .begin = true }, "he"));
+    try testing.expect(r.pollDelivery() == null);
+    _ = try r.receive(dataChunk(11, 0, .{}, "l"));
+    try testing.expectEqualStrings("hello", r.pollDelivery().?.data);
+    try testing.expectEqual(@as(usize, 0), r.held);
+}
+
+test "forward TSN skips abandoned messages" {
+    var r = Receiver.init(testing.allocator, 100, 1 << 20);
+    defer r.deinit();
+    _ = try r.receive(dataChunk(100, 0, .{ .begin = true }, "partial"));
+    _ = try r.receive(dataChunk(102, 2, whole, "third"));
+    try testing.expect(r.pollDelivery() == null);
+
+    var value: [8]u8 = undefined;
+    std.mem.writeInt(u32, value[0..4], 101, .big);
+    std.mem.writeInt(u16, value[4..6], 1, .big);
+    std.mem.writeInt(u16, value[6..8], 1, .big);
+    const forward = try chunk.ForwardTsn.parse(.{ .type = .forward_tsn, .flags = 0, .value = &value });
+    try r.forward(&forward);
+
+    try testing.expectEqual(@as(u32, 102), r.cumulative_tsn);
+    try testing.expectEqualStrings("third", r.pollDelivery().?.data);
+    try testing.expectEqual(@as(usize, 0), r.held);
+}
+
+test "drops data beyond the receive window" {
+    var r = Receiver.init(testing.allocator, 1, 4);
+    defer r.deinit();
+    try testing.expectEqual(Outcome.dropped, try r.receive(dataChunk(3, 2, whole, "toolarge")));
+    try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(1, 0, whole, "next in line")));
+    try testing.expectEqual(Outcome.dropped, try r.receive(dataChunk(1 + max_tsn_window + 1, 0, whole, "x")));
+}
+
+test "deferred reset replays data for the new stream" {
+    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    defer r.deinit();
+    _ = try r.receive(dataChunk(1, 0, whole, "old0"));
+    try testing.expect(!try r.requestReset(2, &.{1}));
+    // The new incarnation of the stream starts at SSN 0 before the last old message arrived.
+    _ = try r.receive(dataChunk(3, 0, whole, "new0"));
+    _ = try r.receive(dataChunk(2, 1, whole, "old1"));
+    try r.completeDeferred();
+    try testing.expectEqualStrings("old0", r.pollDelivery().?.data);
+    try testing.expectEqualStrings("old1", r.pollDelivery().?.data);
+    try testing.expectEqualStrings("new0", r.pollDelivery().?.data);
+}
