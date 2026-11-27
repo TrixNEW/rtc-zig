@@ -26,6 +26,14 @@ const ciphersuites = [_]c_int{
     0,
 };
 
+/// Offered only because some peers, Pion among them, fail the handshake
+/// unless use_srtp is negotiated. Nothing is ever protected with SRTP.
+const srtp_profiles = [_]c.mbedtls_ssl_srtp_profile{
+    c.MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
+    c.MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32,
+    c.MBEDTLS_TLS_SRTP_UNSET,
+};
+
 fn rng(context: ?*anyopaque, output: [*c]u8, len: usize) callconv(.c) c_int {
     const random: *const std.Random = @ptrCast(@alignCast(context.?));
     random.bytes(output[0..len]);
@@ -166,6 +174,7 @@ pub const Session = struct {
         c.mbedtls_ssl_conf_handshake_timeout(&s.config, 500, 8000);
         c.mbedtls_ssl_conf_read_timeout(&s.config, 0);
         try check(c.mbedtls_ssl_conf_own_cert(&s.config, &certificate.crt, &certificate.key));
+        try check(c.mbedtls_ssl_conf_dtls_srtp_protection_profiles(&s.config, &srtp_profiles));
 
         try check(c.mbedtls_ssl_setup(&s.ssl, &s.config));
         c.mbedtls_ssl_set_bio(&s.ssl, s, send, recv, null);

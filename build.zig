@@ -24,6 +24,27 @@ pub fn build(b: *std.Build) void {
     });
     integration.addImport("rtc", rtc);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
+
+    const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });
+    const pion = b.addSystemCommand(&.{ "go", "build", "-o" });
+    pion.setCwd(b.path("interop/pion"));
+    const pion_exe = pion.addOutputFileArg(if (target.result.os.tag == .windows) "pion-peer.exe" else "pion-peer");
+    pion.addArg(".");
+    const interop = b.addRunArtifact(driver);
+    interop.addFileArg(pion_exe);
+    b.step("interop", "Check interoperability with Pion (needs Go)").dependOn(&interop.step);
+}
+
+fn executable(
+    b: *std.Build,
+    path: []const u8,
+    rtc: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
+    module.addImport("rtc", rtc);
+    return module;
 }
 
 const Mbedtls = struct {

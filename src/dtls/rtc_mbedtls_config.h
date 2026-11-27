@@ -57,6 +57,9 @@
 #define MBEDTLS_SSL_DTLS_BADMAC_LIMIT
 #define MBEDTLS_SSL_EXTENDED_MASTER_SECRET
 #define MBEDTLS_SSL_ALL_ALERT_MESSAGES
+/* Only the use_srtp extension (RFC 5764) is negotiated: Pion refuses a
+ * handshake without it, even for data channels. No SRTP keys are derived. */
+#define MBEDTLS_SSL_DTLS_SRTP
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 #define MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 
