@@ -21,7 +21,11 @@ pub const Outgoing = struct {
 /// Kernel buffers sized for bursts from many peers on one socket.
 const buffer_bytes = 4 << 20;
 
-pub const Socket = if (builtin.os.tag == .windows) WindowsSocket else PosixSocket;
+pub const Socket = switch (builtin.os.tag) {
+    .windows => WindowsSocket,
+    .linux => LinuxSocket,
+    else => PosixSocket,
+};
 
 const max_wait = 4096;
 
@@ -40,7 +44,7 @@ pub fn wait(sockets: []const *Socket, wait_ns: ?u64, ready: []bool) bool {
         return true;
     }
     var fds: [max_wait]std.posix.pollfd = undefined;
-    for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
+    for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.fd(), .events = std.posix.POLL.IN, .revents = 0 };
     const count = std.posix.poll(fds[0..sockets.len], timeout_ms) catch return false;
     if (count == 0) return false;
     for (fds[0..sockets.len], ready[0..sockets.len]) |fd, *r| r.* = fd.revents != 0;
@@ -62,6 +66,10 @@ const PosixSocket = struct {
 
     pub fn close(s: *PosixSocket, io: Io) void {
         s.socket.close(io);
+    }
+
+    fn fd(s: *const PosixSocket) std.posix.fd_t {
+        return s.socket.handle;
     }
 
     /// Sends best effort: a datagram the network refuses counts as lost.
@@ -94,6 +102,163 @@ const PosixSocket = struct {
         };
         for (messages[0..count], out[0..count]) |m, *o| o.* = .{ .from = m.from, .data = m.data };
         return count;
+    }
+};
+
+/// Non-blocking socket driven by poll(2), recvmmsg(2), and sendmmsg(2), so a
+/// burst of datagrams costs one system call each way.
+const LinuxSocket = struct {
+    handle: linux.fd_t,
+    local: IpAddress,
+
+    const linux = std.os.linux;
+    const sock_dgram = 2;
+    const sock_nonblock = 0o4000;
+    const sock_cloexec = 0o2000000;
+    const sol_socket = 1;
+    const so_sndbuf = 7;
+    const so_rcvbuf = 8;
+    const ipproto_ipv6 = 41;
+    const ipv6_v6only = 26;
+    const msg_dontwait = 0x40;
+
+    const Storage = linux.sockaddr.storage;
+
+    pub fn open(io: Io, address: IpAddress, dual_stack: bool) !LinuxSocket {
+        _ = io;
+        const family: u32 = if (address == .ip6) linux.AF.INET6 else linux.AF.INET;
+        const created = linux.socket(family, sock_dgram | sock_nonblock | sock_cloexec, 0);
+        if (linux.errno(created) != .SUCCESS) return error.SocketCreationFailed;
+        const handle: linux.fd_t = @intCast(created);
+        errdefer _ = linux.close(handle);
+
+        if (address == .ip6) setOption(handle, ipproto_ipv6, ipv6_v6only, @intFromBool(!dual_stack));
+        // Larger buffers are an optimization; the kernel caps them at rmem_max and wmem_max.
+        setOption(handle, sol_socket, so_rcvbuf, buffer_bytes);
+        setOption(handle, sol_socket, so_sndbuf, buffer_bytes);
+
+        var storage: Storage = undefined;
+        const len = toSockaddr(address, &storage);
+        switch (linux.errno(linux.bind(handle, @ptrCast(&storage), len))) {
+            .SUCCESS => {},
+            .ADDRINUSE => return error.AddressInUse,
+            else => return error.SocketCreationFailed,
+        }
+        var name_len: linux.socklen_t = @sizeOf(Storage);
+        if (linux.errno(linux.getsockname(handle, @ptrCast(&storage), &name_len)) != .SUCCESS) return error.SocketCreationFailed;
+        return .{ .handle = handle, .local = fromSockaddr(&storage) };
+    }
+
+    fn setOption(handle: linux.fd_t, level: i32, name: u32, value: c_int) void {
+        _ = linux.setsockopt(handle, level, name, std.mem.asBytes(&value), @sizeOf(c_int));
+    }
+
+    pub fn close(s: *LinuxSocket, io: Io) void {
+        _ = io;
+        _ = linux.close(s.handle);
+    }
+
+    fn fd(s: *const LinuxSocket) linux.fd_t {
+        return s.handle;
+    }
+
+    pub fn send(s: *LinuxSocket, io: Io, messages: []const Outgoing) void {
+        _ = io;
+        var headers: [64]linux.mmsghdr = undefined;
+        var names: [64]Storage = undefined;
+        var vectors: [64]std.posix.iovec_const = undefined;
+        var at: usize = 0;
+        while (at < messages.len) {
+            const n = @min(messages.len - at, headers.len);
+            for (messages[at..][0..n], 0..) |*m, i| {
+                const name_len = toSockaddr(m.to, &names[i]);
+                vectors[i] = .{ .base = m.data.ptr, .len = m.data.len };
+                headers[i] = .{ .hdr = .{
+                    .name = @ptrCast(&names[i]),
+                    .namelen = name_len,
+                    .iov = @ptrCast(&vectors[i]),
+                    .iovlen = 1,
+                    .control = null,
+                    .controllen = 0,
+                    .flags = 0,
+                }, .len = 0 };
+            }
+            var sent: usize = 0;
+            while (sent < n) {
+                const rc = linux.sendmmsg(s.handle, headers[sent..n].ptr, @intCast(n - sent), 0);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => sent += rc,
+                    .INTR => {},
+                    .AGAIN => {
+                        // The send buffer is full: wait briefly for room, then treat the
+                        // rest as lost, which retransmission and congestion control handle.
+                        var pfd: [1]linux.pollfd = .{.{ .fd = s.handle, .events = linux.POLL.OUT, .revents = 0 }};
+                        const rc_poll = linux.poll(&pfd, 1, 10);
+                        if (linux.errno(rc_poll) != .SUCCESS or rc_poll == 0) break;
+                    },
+                    // One unroutable or oversized datagram must not block the others.
+                    else => sent += 1,
+                }
+            }
+            at += n;
+        }
+    }
+
+    pub fn receive(s: *LinuxSocket, io: Io, wait_ns: ?u64, out: []Incoming, buffer: []u8) error{Canceled}!usize {
+        _ = io;
+        if (wait_ns != 0) {
+            const timeout: i32 = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(i32))) else -1;
+            var pfd: [1]linux.pollfd = .{.{ .fd = s.handle, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.poll(&pfd, 1, timeout);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return 0;
+        }
+
+        var headers: [64]linux.mmsghdr = undefined;
+        var names: [64]Storage = undefined;
+        var vectors: [64]std.posix.iovec = undefined;
+        const n = @min(out.len, headers.len, buffer.len / net.max_datagram);
+        for (0..n) |i| {
+            vectors[i] = .{ .base = buffer[i * net.max_datagram ..].ptr, .len = net.max_datagram };
+            headers[i] = .{ .hdr = .{
+                .name = @ptrCast(&names[i]),
+                .namelen = @sizeOf(Storage),
+                .iov = @ptrCast(&vectors[i]),
+                .iovlen = 1,
+                .control = null,
+                .controllen = 0,
+                .flags = 0,
+            }, .len = 0 };
+        }
+        const rc = linux.recvmmsg(s.handle, &headers, @intCast(n), msg_dontwait, null);
+        if (linux.errno(rc) != .SUCCESS) return 0;
+        for (headers[0..rc], out[0..rc], 0..) |h, *o, i| {
+            o.* = .{ .from = fromSockaddr(&names[i]), .data = buffer[i * net.max_datagram ..][0..h.len] };
+        }
+        return rc;
+    }
+
+    fn toSockaddr(address: IpAddress, storage: *Storage) linux.socklen_t {
+        switch (address) {
+            .ip4 => |ip| {
+                const sin: *linux.sockaddr.in = @ptrCast(storage);
+                sin.* = .{ .port = std.mem.nativeToBig(u16, ip.port), .addr = @bitCast(ip.bytes) };
+                return @sizeOf(linux.sockaddr.in);
+            },
+            .ip6 => |ip| {
+                const sin6: *linux.sockaddr.in6 = @ptrCast(storage);
+                sin6.* = .{ .port = std.mem.nativeToBig(u16, ip.port), .flowinfo = 0, .addr = ip.bytes, .scope_id = ip.interface.index };
+                return @sizeOf(linux.sockaddr.in6);
+            },
+        }
+    }
+
+    fn fromSockaddr(storage: *const Storage) IpAddress {
+        if (storage.family == linux.AF.INET6) {
+            const sin6: *const linux.sockaddr.in6 = @ptrCast(storage);
+            return .{ .ip6 = .{ .bytes = sin6.addr, .port = std.mem.bigToNative(u16, sin6.port), .interface = .{ .index = sin6.scope_id } } };
+        }
+        const sin: *const linux.sockaddr.in = @ptrCast(storage);
+        return .{ .ip4 = .{ .bytes = @bitCast(sin.addr), .port = std.mem.bigToNative(u16, sin.port) } };
     }
 };
 
