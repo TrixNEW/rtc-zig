@@ -23,6 +23,30 @@ const buffer_bytes = 4 << 20;
 
 pub const Socket = if (builtin.os.tag == .windows) WindowsSocket else PosixSocket;
 
+const max_wait = 4096;
+
+/// Waits until at least one socket is readable, setting `ready[i]` for each
+/// one that is. Returns false on timeout. Uses poll(2) or WSAPoll, which is
+/// linear in the number of sockets; enough for the few sockets of a shared
+/// runtime plus its dedicated and relay sockets.
+pub fn wait(sockets: []const *Socket, wait_ns: ?u64, ready: []bool) bool {
+    std.debug.assert(sockets.len <= max_wait and ready.len >= sockets.len);
+    const timeout_ms: i32 = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(i32))) else -1;
+    if (builtin.os.tag == .windows) {
+        var fds: [max_wait]WindowsSocket.PollFd = undefined;
+        for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.handle, .events = WindowsSocket.poll_read, .revents = 0 };
+        if (WindowsSocket.WSAPoll(&fds, @intCast(sockets.len), timeout_ms) <= 0) return false;
+        for (fds[0..sockets.len], ready[0..sockets.len]) |fd, *r| r.* = fd.revents != 0;
+        return true;
+    }
+    var fds: [max_wait]std.posix.pollfd = undefined;
+    for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.socket.handle, .events = std.posix.POLL.IN, .revents = 0 };
+    const count = std.posix.poll(fds[0..sockets.len], timeout_ms) catch return false;
+    if (count == 0) return false;
+    for (fds[0..sockets.len], ready[0..sockets.len]) |fd, *r| r.* = fd.revents != 0;
+    return true;
+}
+
 const PosixSocket = struct {
     socket: Io.net.Socket,
     local: IpAddress,
@@ -151,10 +175,9 @@ const WindowsSocket = struct {
 
     pub fn receive(s: *WindowsSocket, io: Io, wait_ns: ?u64, out: []Incoming, buffer: []u8) error{Canceled}!usize {
         _ = io;
-        var wait: c_int = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(c_int))) else -1;
+        const timeout: c_int = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(c_int))) else -1;
         var fd: PollFd = .{ .fd = s.handle, .events = poll_read, .revents = 0 };
-        if (WSAPoll(@ptrCast(&fd), 1, wait) <= 0) return 0;
-        wait = 0;
+        if (WSAPoll(@ptrCast(&fd), 1, timeout) <= 0) return 0;
 
         var count: usize = 0;
         var used: usize = 0;

@@ -36,6 +36,12 @@ pub fn build(b: *std.Build) void {
     const interop = b.addRunArtifact(driver);
     interop.addFileArg(pion_exe);
     b.step("interop", "Check interoperability with Pion (needs Go)").dependOn(&interop.step);
+
+    const bench = b.addExecutable(.{ .name = "rtc-bench", .root_module = executable(b, "benchmarks/rtc.zig", rtc, target, optimize) });
+    const bench_step = b.step("bench", "Build the transport benchmark (run zig-out/bin/rtc-bench)");
+    bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
+    const micro = b.addExecutable(.{ .name = "rtc-micro", .root_module = executable(b, "benchmarks/micro.zig", rtc, target, optimize) });
+    bench_step.dependOn(&b.addInstallArtifact(micro, .{}).step);
 }
 
 fn executable(

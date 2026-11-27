@@ -225,6 +225,7 @@ pub fn connect(a: *Association, now: u64) void {
     a.control_rto = @as(u64, a.config.timing.rto_initial_ms) * ms;
     a.control_attempts = 0;
     a.control_at = now;
+    a.controlTimeout();
 }
 
 fn nonZeroTag(a: *Association) u32 {
@@ -417,7 +418,9 @@ fn handleInitAck(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocator.
     a.cookie_echo = try a.allocator.dupe(u8, cookie);
     a.state = .cookie_echoed;
     a.control_attempts = 0;
+    a.control_rto = @as(u64, a.config.timing.rto_initial_ms) * ms;
     a.control_at = a.now;
+    a.controlTimeout();
     try a.establishParameters(peer.initial_tsn, peer.a_rwnd, peer.outbound_streams, peer.inbound_streams, peer.forward_tsn, peer.reconfig);
 }
 
@@ -708,6 +711,7 @@ fn startControlTimer(a: *Association) void {
     a.control_attempts = 0;
     a.control_rto = a.sender.?.rto;
     a.control_at = a.now;
+    a.controlTimeout();
 }
 
 fn protocolError(a: *Association) void {

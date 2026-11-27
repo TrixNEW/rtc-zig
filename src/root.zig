@@ -27,6 +27,11 @@ pub const socket_ip6 = @import("net.zig").host_ip6;
 pub const sdp = @import("sdp.zig");
 pub const stun = @import("stun.zig");
 
+/// Protocol layers, for callers composing their own stack.
+pub const ice = @import("ice.zig");
+pub const dtls = @import("dtls.zig");
+pub const SctpAssociation = @import("sctp/Association.zig");
+
 test {
     _ = @import("stun.zig");
     _ = @import("net.zig");

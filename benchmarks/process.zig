@@ -1,0 +1,57 @@
+//! Process CPU time and resident memory, for benchmark reports.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+/// User plus system CPU time of the whole process, in nanoseconds.
+pub fn cpuTime() u64 {
+    if (builtin.os.tag == .windows) {
+        var creation: u64 = undefined;
+        var exit: u64 = undefined;
+        var kernel: u64 = undefined;
+        var user: u64 = undefined;
+        if (GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user) == 0) return 0;
+        return (kernel + user) * 100;
+    }
+    const usage = std.posix.getrusage(std.posix.rusage.SELF);
+    const total_us = (@as(u64, @intCast(usage.utime.sec)) + @as(u64, @intCast(usage.stime.sec))) * std.time.us_per_s +
+        @as(u64, @intCast(usage.utime.usec)) + @as(u64, @intCast(usage.stime.usec));
+    return total_us * std.time.ns_per_us;
+}
+
+/// Current resident set size in bytes, or 0 when unavailable.
+pub fn residentBytes() u64 {
+    if (builtin.os.tag == .windows) {
+        var counters: ProcessMemoryCounters = undefined;
+        counters.cb = @sizeOf(ProcessMemoryCounters);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, @sizeOf(ProcessMemoryCounters)) == 0) return 0;
+        return counters.working_set_size;
+    }
+    if (builtin.os.tag != .linux) return 0;
+    // statm: size resident shared ... in pages.
+    var buffer: [128]u8 = undefined;
+    const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/self/statm", .{}, 0) catch return 0;
+    defer std.posix.close(fd);
+    const len = std.posix.read(fd, &buffer) catch return 0;
+    var fields = std.mem.tokenizeScalar(u8, buffer[0..len], ' ');
+    _ = fields.next();
+    const pages = std.fmt.parseInt(u64, fields.next() orelse return 0, 10) catch return 0;
+    return pages * std.heap.pageSize();
+}
+
+const ProcessMemoryCounters = extern struct {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+};
+
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) *anyopaque;
+extern "kernel32" fn GetProcessTimes(process: *anyopaque, creation: *u64, exit: *u64, kernel: *u64, user: *u64) callconv(.winapi) c_int;
+extern "kernel32" fn K32GetProcessMemoryInfo(process: *anyopaque, counters: *ProcessMemoryCounters, size: u32) callconv(.winapi) c_int;

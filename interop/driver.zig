@@ -58,7 +58,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     var runtime: rtc.Runtime = undefined;
     try runtime.init(gpa, io, .{ .bind = .{ .ip4 = .loopback(0) } });
     defer runtime.deinit();
-    const handle = try runtime.createPeer(.{ .certificate = certificate, .seed = undefined });
+    const handle = try runtime.createPeer(.{ .certificate = certificate, .seed = undefined }, .{});
     const peer = runtime.peer(handle).?;
 
     var description: [16 * 1024]u8 = undefined;

@@ -30,6 +30,7 @@ pub const Setup = enum {
 pub const Fingerprint = struct {
     algorithm: Algorithm,
     len: u8,
+    /// Bytes past `len` are zero, so whole arrays compare correctly.
     digest: [64]u8,
 
     pub const Algorithm = enum {
@@ -55,7 +56,7 @@ pub const Fingerprint = struct {
     }
 
     pub fn of(algorithm: Algorithm, der: []const u8) Fingerprint {
-        var f: Fingerprint = .{ .algorithm = algorithm, .len = algorithm.digestLength(), .digest = undefined };
+        var f: Fingerprint = .{ .algorithm = algorithm, .len = algorithm.digestLength(), .digest = @splat(0) };
         const h = std.crypto.hash;
         switch (algorithm) {
             .@"sha-1" => h.Sha1.hash(der, f.digest[0..20], .{}),
@@ -78,7 +79,7 @@ pub const Fingerprint = struct {
         const name = std.ascii.lowerString(&lower, text[0..space]);
         const algorithm = std.meta.stringToEnum(Algorithm, name) orelse return null;
 
-        var f: Fingerprint = .{ .algorithm = algorithm, .len = algorithm.digestLength(), .digest = undefined };
+        var f: Fingerprint = .{ .algorithm = algorithm, .len = algorithm.digestLength(), .digest = @splat(0) };
         const hex = std.mem.trim(u8, text[space + 1 ..], " ");
         if (hex.len != @as(usize, f.len) * 3 - 1) return null;
         for (f.digest[0..f.len], 0..) |*byte, i| {

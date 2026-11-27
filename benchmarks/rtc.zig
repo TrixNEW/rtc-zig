@@ -1,0 +1,343 @@
+//! rtc-zig side of the transport benchmarks. Two runtimes, each on its own
+//! thread, talk over loopback with full DTLS and SCTP. Workloads and output
+//! match benchmarks/libdatachannel and benchmarks/pion.
+//!
+//!     bench rtt <round trips>
+//!     bench throughput <message size> <seconds> [reliable|unreliable]
+//!     bench connect <connections>
+
+const std = @import("std");
+const rtc = @import("rtc");
+const process = @import("process.zig");
+const Io = std.Io;
+
+const ms = std.time.ns_per_ms;
+const s = std.time.ns_per_s;
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 3) return error.Usage;
+    const gpa = std.heap.smp_allocator;
+    const io = init.io;
+
+    var seed: [32]u8 = undefined;
+    try io.randomSecure(&seed);
+    var csprng: std.Random.DefaultCsprng = .init(seed);
+    var certificate: rtc.Certificate = undefined;
+    try certificate.generate(csprng.random());
+    defer certificate.deinit();
+
+    const workload = args[1];
+    if (std.mem.eql(u8, workload, "rtt")) {
+        try rtt(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "throughput")) {
+        const reliable = args.len < 5 or std.mem.eql(u8, args[4], "reliable");
+        try throughput(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10), try std.fmt.parseInt(u64, args[3], 10), reliable);
+    } else if (std.mem.eql(u8, workload, "connect")) {
+        try connect(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else return error.Usage;
+}
+
+const Side = struct {
+    runtime: rtc.Runtime,
+    peers: std.ArrayList(rtc.Runtime.Handle) = .empty,
+    /// Reliable and unreliable channel of each offerer peer.
+    channels: std.ArrayList([2]rtc.Peer.Channel) = .empty,
+};
+
+/// Builds `count` connected pairs, offerer peers on `a` and answerers on `b`.
+/// Returns per-connection setup latency in nanoseconds.
+fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certificate, count: usize) ![]u64 {
+    const started = try gpa.alloc(u64, count);
+    defer gpa.free(started);
+    const latency = try gpa.alloc(u64, count);
+    @memset(latency, 0);
+
+    var description: [8192]u8 = undefined;
+    for (0..count) |i| {
+        const ha = try a.runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .connect_timeout_ms = 120_000 }, .{ .dedicated_socket = true });
+        const hb = try b.runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .connect_timeout_ms = 120_000 }, .{});
+        try a.peers.append(gpa, ha);
+        try b.peers.append(gpa, hb);
+        const pa = a.runtime.peer(ha).?;
+        const pb = b.runtime.peer(hb).?;
+        try a.channels.append(gpa, .{
+            try pa.createChannel(.{ .label = "ReliableDataChannel" }),
+            try pa.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 }),
+        });
+
+        started[i] = a.runtime.now();
+        var w: Io.Writer = .fixed(&description);
+        try pa.createOffer(a.runtime.now(), &w);
+        try pb.setRemoteDescription(b.runtime.now(), .offer, w.buffered());
+        w = .fixed(&description);
+        try pb.createAnswer(b.runtime.now(), &w);
+        try pa.setRemoteDescription(a.runtime.now(), .answer, w.buffered());
+    }
+
+    // Done when every answerer has both channels, so data can flow both ways.
+    var open = try gpa.alloc(u8, count);
+    defer gpa.free(open);
+    @memset(open, 0);
+    var remaining = count;
+    const deadline = a.runtime.now() + 300 * s;
+    while (remaining > 0) {
+        if (a.runtime.now() > deadline) return error.ConnectTimeout;
+        try a.runtime.poll(0);
+        while (a.runtime.pollEvent()) |_| {}
+        try b.runtime.poll(1 * ms);
+        while (b.runtime.pollEvent()) |e| switch (e.event) {
+            .channel_open => {
+                const i = indexOf(b.peers.items, e.peer);
+                open[i] += 1;
+                if (open[i] == 2) {
+                    latency[i] = b.runtime.now() - started[i];
+                    remaining -= 1;
+                }
+            },
+            .closed => |reason| {
+                std.debug.print("connection {d} failed: {t}\n", .{ indexOf(b.peers.items, e.peer), reason });
+                return error.ConnectionFailed;
+            },
+            else => {},
+        };
+    }
+    return latency;
+}
+
+fn indexOf(handles: []const rtc.Runtime.Handle, handle: rtc.Runtime.Handle) usize {
+    return std.mem.indexOfScalar(rtc.Runtime.Handle, handles, handle).?;
+}
+
+fn initSides(gpa: std.mem.Allocator, io: Io, a: *Side, b: *Side) !void {
+    a.* = .{ .runtime = undefined };
+    b.* = .{ .runtime = undefined };
+    try a.runtime.init(gpa, io, .{ .bind = .{ .ip4 = .loopback(0) } });
+    try b.runtime.init(gpa, io, .{ .bind = .{ .ip4 = .loopback(0) } });
+}
+
+fn deinitSides(gpa: std.mem.Allocator, a: *Side, b: *Side) void {
+    a.peers.deinit(gpa);
+    b.peers.deinit(gpa);
+    a.channels.deinit(gpa);
+    a.runtime.deinit();
+    b.runtime.deinit();
+}
+
+const Echo = struct {
+    side: *Side,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(e: *Echo) void {
+        const rt = &e.side.runtime;
+        while (!e.stop.load(.acquire)) {
+            rt.poll(5 * ms) catch return;
+            while (rt.pollEvent()) |event| switch (event.event) {
+                .message => |m| {
+                    const p = rt.peer(event.peer) orelse continue;
+                    p.send(m.channel, m.data, m.binary) catch {};
+                },
+                else => {},
+            };
+        }
+    }
+};
+
+fn rtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+    _ = try establish(gpa, &a, &b, certificate, 1);
+
+    var echo: Echo = .{ .side = &b };
+    const thread = try std.Thread.spawn(.{}, Echo.run, .{&echo});
+    defer {
+        echo.stop.store(true, .release);
+        thread.join();
+    }
+
+    const peer = a.runtime.peer(a.peers.items[0]).?;
+    const channel = a.channels.items[0][0];
+    const samples = try gpa.alloc(u64, count);
+    defer gpa.free(samples);
+    var message: [64]u8 = @splat(0);
+    const cpu_start = process.cpuTime();
+
+    // Warm up congestion control and caches before measuring.
+    for (0..count + 200) |i| {
+        std.mem.writeInt(u64, message[0..8], i, .little);
+        const sent = a.runtime.now();
+        try peer.send(channel, &message, true);
+        while (true) {
+            try a.runtime.poll(10 * ms);
+            var got = false;
+            while (a.runtime.pollEvent()) |event| {
+                if (event.event == .message and std.mem.readInt(u64, event.event.message.data[0..8], .little) == i) got = true;
+            }
+            if (got) break;
+        }
+        if (i >= 200) samples[i - 200] = a.runtime.now() - sent;
+    }
+    const cpu = process.cpuTime() - cpu_start;
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    try report("rtt", .{
+        .count = count,
+        .p50_us = percentile(samples, 50),
+        .p95_us = percentile(samples, 95),
+        .p99_us = percentile(samples, 99),
+        .p999_us = percentile(samples, 99.9),
+        .cpu_us_per_round_trip = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(count)),
+    });
+}
+
+fn percentile(sorted: []const u64, p: f64) f64 {
+    const index: usize = @intFromFloat(@floor(@as(f64, @floatFromInt(sorted.len - 1)) * p / 100.0));
+    return @as(f64, @floatFromInt(sorted[index])) / 1000.0;
+}
+
+const Counter = struct {
+    side: *Side,
+    size: usize,
+    stop: std.atomic.Value(bool) = .init(false),
+    received: std.atomic.Value(u64) = .init(0),
+    first_at: u64 = 0,
+    last_at: u64 = 0,
+    out_of_order: u64 = 0,
+    corrupt: u64 = 0,
+
+    fn run(c: *Counter) void {
+        const rt = &c.side.runtime;
+        var expected: u64 = 0;
+        while (!c.stop.load(.acquire)) {
+            rt.poll(5 * ms) catch return;
+            while (rt.pollEvent()) |event| switch (event.event) {
+                .message => |m| {
+                    if (m.data.len != c.size) {
+                        c.corrupt += 1;
+                        continue;
+                    }
+                    const seq = std.mem.readInt(u64, m.data[0..8], .little);
+                    if (seq < expected) c.out_of_order += 1;
+                    expected = seq + 1;
+                    const now = rt.now();
+                    if (c.first_at == 0) c.first_at = now;
+                    c.last_at = now;
+                    _ = c.received.fetchAdd(1, .monotonic);
+                },
+                else => {},
+            };
+        }
+    }
+};
+
+fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, size: usize, seconds: u64, reliable: bool) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+    _ = try establish(gpa, &a, &b, certificate, 1);
+
+    var counter: Counter = .{ .side = &b, .size = size };
+    const thread = try std.Thread.spawn(.{}, Counter.run, .{&counter});
+
+    const peer = a.runtime.peer(a.peers.items[0]).?;
+    const channel = a.channels.items[0][if (reliable) 0 else 1];
+    const message = try gpa.alloc(u8, size);
+    defer gpa.free(message);
+    @memset(message, 0x5a);
+
+    const cpu_start = process.cpuTime();
+    const start = a.runtime.now();
+    var sent: u64 = 0;
+    while (a.runtime.now() - start < seconds * s) {
+        while (true) {
+            std.mem.writeInt(u64, message[0..8], sent, .little);
+            peer.send(channel, message, true) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return err,
+            };
+            sent += 1;
+            // Unreliable traffic has no backpressure from the receiver, so pace it by the window.
+            if (!reliable and peer.bufferedAmount(channel) > 256 * 1024) break;
+        }
+        try a.runtime.poll(1 * ms);
+        while (a.runtime.pollEvent()) |_| {}
+    }
+    // Give in-flight data a moment to land, then stop counting.
+    const drain_until = a.runtime.now() + 500 * ms;
+    while (a.runtime.now() < drain_until) {
+        try a.runtime.poll(10 * ms);
+        while (a.runtime.pollEvent()) |_| {}
+    }
+    counter.stop.store(true, .release);
+    thread.join();
+    const cpu = process.cpuTime() - cpu_start;
+
+    const received = counter.received.load(.monotonic);
+    const elapsed = @as(f64, @floatFromInt(@max(counter.last_at - counter.first_at, 1))) / s;
+    try report("throughput", .{
+        .size = size,
+        .reliable = reliable,
+        .sent = sent,
+        .received = received,
+        .messages_per_second = @as(f64, @floatFromInt(received)) / elapsed,
+        .mib_per_second = @as(f64, @floatFromInt(received * size)) / elapsed / (1024 * 1024),
+        .delivery_rate = @as(f64, @floatFromInt(received)) / @as(f64, @floatFromInt(@max(sent, 1))),
+        .out_of_order = counter.out_of_order,
+        .corrupt = counter.corrupt,
+        .cpu_us_per_message = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(@max(received, 1))),
+    });
+}
+
+fn connect(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+
+    const rss_before = process.residentBytes();
+    const cpu_start = process.cpuTime();
+    const start = a.runtime.now();
+    const latency = try establish(gpa, &a, &b, certificate, count);
+    defer gpa.free(latency);
+    const total = a.runtime.now() - start;
+    const cpu = process.cpuTime() - cpu_start;
+
+    // Let handshakes settle so the idle footprint is what gets measured.
+    const settle = a.runtime.now() + 1 * s;
+    while (a.runtime.now() < settle) {
+        try a.runtime.poll(0);
+        while (a.runtime.pollEvent()) |_| {}
+        try b.runtime.poll(5 * ms);
+        while (b.runtime.pollEvent()) |_| {}
+    }
+    const rss_after = process.residentBytes();
+
+    std.mem.sort(u64, latency, {}, std.sort.asc(u64));
+    try report("connect", .{
+        .connections = count,
+        .total_ms = @as(f64, @floatFromInt(total)) / ms,
+        .connections_per_second = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(total)) / s),
+        .p50_ms = percentile(latency, 50) / 1000.0,
+        .p99_ms = percentile(latency, 99) / 1000.0,
+        .rss_per_connection_kib = @as(f64, @floatFromInt(rss_after -| rss_before)) / 1024.0 / @as(f64, @floatFromInt(count * 2)),
+        .cpu_ms_per_connection = @as(f64, @floatFromInt(cpu)) / ms / @as(f64, @floatFromInt(count)),
+    });
+}
+
+fn report(comptime workload: []const u8, values: anytype) !void {
+    var buffer: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try w.print("{{\"implementation\":\"rtc-zig\",\"workload\":\"{s}\"", .{workload});
+    inline for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| {
+        try w.print(",\"{s}\":", .{name});
+        const value = @field(values, name);
+        switch (@typeInfo(@TypeOf(value))) {
+            .float, .comptime_float => try w.print("{d:.3}", .{value}),
+            else => try w.print("{}", .{value}),
+        }
+    }
+    try w.writeAll("}\n");
+    std.debug.print("{s}", .{w.buffered()});
+}

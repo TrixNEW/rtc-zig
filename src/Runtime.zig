@@ -2,9 +2,14 @@
 //!
 //! Inbound datagrams are routed by remote address, or by the ICE username of
 //! a first STUN request. Timers sit in one heap, so idle peers cost nothing
-//! per iteration; only peers with new work are flushed. Peers that use TURN
-//! get one extra socket per allocation, since TURN identifies allocations by
-//! the client's address.
+//! per iteration; only peers with new work are flushed.
+//!
+//! Address routing needs every remote address to belong to one peer. A server
+//! talking to many clients gets that for free. Peers that may share a remote
+//! address with another peer, such as several outbound connections to the
+//! same server, should use `dedicated_socket`. Peers that use TURN get one
+//! socket per allocation, since TURN identifies allocations by the client's
+//! address.
 //!
 //! Threading: a runtime and its peers belong to the thread that calls `poll`.
 //! Only `wake` may be called from other threads. For more cores, run one
@@ -54,7 +59,6 @@ pub const Event = struct {
 const batch_size = 32;
 const max_routes_per_peer = 32;
 const max_relays_per_peer = 4;
-const relay_poll_ns = 5 * std.time.ns_per_ms;
 
 const Endpoint = struct {
     socket: udp.Socket,
@@ -87,7 +91,13 @@ const Slot = struct {
     has_events: bool = false,
     ufrag: [8]u8 = undefined,
     routes: std.ArrayList(RouteKey) = .empty,
+    dedicated: ?*Endpoint = null,
     relays: [max_relays_per_peer]?*Endpoint = @splat(null),
+};
+
+pub const PeerOptions = struct {
+    /// Gives the peer its own socket instead of the shared one.
+    dedicated_socket: bool = false,
 };
 
 const Timer = struct {
@@ -113,7 +123,9 @@ free: std.ArrayList(u32) = .empty,
 live: u32 = 0,
 routes: std.AutoHashMapUnmanaged(RouteKey, u32) = .empty,
 ufrags: std.AutoHashMapUnmanaged([8]u8, u32) = .empty,
-relays: std.ArrayList(*Endpoint) = .empty,
+/// Dedicated and relay sockets, waited on alongside the shared one.
+extra: std.ArrayList(*Endpoint) = .empty,
+ready: std.ArrayList(bool) = .empty,
 timers: std.PriorityQueue(Timer, void, Timer.order) = .empty,
 
 dirty: std.ArrayList(u32) = .empty,
@@ -121,6 +133,7 @@ flushing: std.ArrayList(u32) = .empty,
 eventful: std.ArrayList(u32) = .empty,
 event_cursor: usize = 0,
 
+outgoing_endpoint: ?*Endpoint = null,
 outgoing: [batch_size]udp.Outgoing = undefined,
 outgoing_data: [batch_size][net.max_datagram]u8 = undefined,
 outgoing_count: usize = 0,
@@ -159,11 +172,12 @@ pub fn deinit(rt: *Runtime) void {
         if (slot.peer) |p| p.destroy();
         slot.routes.deinit(rt.allocator);
     }
-    for (rt.relays.items) |endpoint| {
+    for (rt.extra.items) |endpoint| {
         endpoint.socket.close(rt.io);
         rt.allocator.destroy(endpoint);
     }
-    rt.relays.deinit(rt.allocator);
+    rt.extra.deinit(rt.allocator);
+    rt.ready.deinit(rt.allocator);
     rt.shared.socket.close(rt.io);
     rt.allocator.destroy(rt.shared);
     rt.slots.deinit(rt.allocator);
@@ -237,18 +251,32 @@ fn fromWire(rt: *const Runtime, address: IpAddress) IpAddress {
 
 /// Creates a peer bound to the shared socket. `config.seed` is replaced
 /// with fresh secure randomness.
-pub fn createPeer(rt: *Runtime, config: Peer.Config) !Handle {
+pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Handle {
     if (rt.live >= rt.config.max_peers) return error.TooManyPeers;
     var peer_config = config;
     try rt.io.randomSecure(&peer_config.seed);
 
     const p = try Peer.create(rt.allocator, peer_config);
     errdefer p.destroy();
-    for (rt.host_addresses.items) |address| {
-        if (address == .ip6 and !rt.dual_stack) continue;
+
+    var dedicated: ?*Endpoint = null;
+    errdefer if (dedicated) |e| rt.removeEndpoint(e);
+    if (options.dedicated_socket) {
+        var bind = rt.config.bind;
+        bind.setPort(0);
+        dedicated = try rt.addEndpoint(bind, rt.dual_stack, 0, rt.shared.id);
+    }
+    const port = (if (dedicated) |e| e.socket.local else rt.shared.socket.local).getPort();
+    for (rt.host_addresses.items) |host| {
+        if (host == .ip6 and !rt.dual_stack) continue;
+        var address = host;
+        address.setPort(port);
         try p.addHostCandidate(if (address == .ip6) net.host_ip6 else net.host_ip4, address);
     }
-    if (rt.reflexive) |mapped| try p.addReflexiveCandidate(if (mapped == .ip6) net.host_ip6 else net.host_ip4, mapped);
+    // The public mapping learned for the shared socket says nothing about a dedicated one.
+    if (dedicated == null) {
+        if (rt.reflexive) |mapped| try p.addReflexiveCandidate(if (mapped == .ip6) net.host_ip6 else net.host_ip4, mapped);
+    }
 
     try rt.slots.ensureUnusedCapacity(rt.allocator, 1);
     try rt.ufrags.ensureUnusedCapacity(rt.allocator, 1);
@@ -259,6 +287,8 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config) !Handle {
     };
     const slot = &rt.slots.items[index];
     slot.peer = p;
+    slot.dedicated = dedicated;
+    if (dedicated) |e| e.owner = index;
     slot.ufrag = p.agent.localUfrag()[0..8].*;
     rt.ufrags.putAssumeCapacity(slot.ufrag, index);
     p.user = index;
@@ -293,15 +323,11 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     slot.routes.clearAndFree(rt.allocator);
     if (rt.ufrags.get(slot.ufrag) == handle.index) _ = rt.ufrags.remove(slot.ufrag);
     for (&slot.relays) |*relay| {
-        const endpoint = relay.* orelse continue;
-        endpoint.socket.close(rt.io);
-        for (rt.relays.items, 0..) |e, i| if (e == endpoint) {
-            _ = rt.relays.swapRemove(i);
-            break;
-        };
-        rt.allocator.destroy(endpoint);
+        if (relay.*) |endpoint| rt.removeEndpoint(endpoint);
         relay.* = null;
     }
+    if (slot.dedicated) |endpoint| rt.removeEndpoint(endpoint);
+    slot.dedicated = null;
     p.destroy();
     slot.peer = null;
     slot.timer_at = null;
@@ -330,12 +356,25 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
     var deadline: ?u64 = if (timeout_ns) |t| current + t else null;
     if (rt.nextTimer()) |at| deadline = if (deadline) |d| @min(d, at) else at;
 
-    var wait: ?u64 = if (deadline) |d| d -| current else null;
-    // Relay sockets are rare, so instead of waiting on several sockets at once
-    // they are polled without blocking and cap the wait on the shared socket.
-    if (rt.relays.items.len > 0) wait = @min(wait orelse relay_poll_ns, relay_poll_ns);
-    try rt.receiveFrom(rt.shared, wait);
-    for (rt.relays.items) |endpoint| try rt.receiveFrom(endpoint, 0);
+    const wait: ?u64 = if (deadline) |d| d -| current else null;
+    if (rt.extra.items.len == 0) {
+        try rt.receiveFrom(rt.shared, wait);
+    } else {
+        var sockets: std.ArrayList(*udp.Socket) = .empty;
+        defer sockets.deinit(rt.allocator);
+        try sockets.ensureTotalCapacity(rt.allocator, 1 + rt.extra.items.len);
+        sockets.appendAssumeCapacity(&rt.shared.socket);
+        for (rt.extra.items) |e| sockets.appendAssumeCapacity(&e.socket);
+        try rt.ready.resize(rt.allocator, sockets.items.len);
+        if (udp.wait(sockets.items, wait, rt.ready.items)) {
+            if (rt.ready.items[0]) try rt.receiveFrom(rt.shared, 0);
+            for (sockets.items[1..], rt.ready.items[1..]) |socket, ready| {
+                if (!ready) continue;
+                const endpoint: *Endpoint = @fieldParentPtr("socket", socket);
+                try rt.receiveFrom(endpoint, 0);
+            }
+        }
+    }
 
     current = rt.now();
     rt.fireTimers(current);
@@ -365,7 +404,12 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
     if (data.len == 0) return;
     if (e.owner) |index| {
         const p = rt.slots.items[index].peer orelse return;
-        p.handleReceive(current, e.id, wire_from, data);
+        if (e.id >= net.first_relay) {
+            p.handleReceive(current, e.id, wire_from, data);
+        } else {
+            const from = rt.fromWire(wire_from);
+            p.handleReceive(current, if (from == .ip6) net.host_ip6 else net.host_ip4, from, data);
+        }
         p.markDirty();
         return;
     }
@@ -440,15 +484,27 @@ fn drainTransmits(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
         if (rt.outgoing_count == batch_size) rt.sendOutgoing();
         const buffer = &rt.outgoing_data[rt.outgoing_count];
         const t = p.pollTransmit(current, buffer) orelse return;
-        if (t.socket >= net.first_relay) {
-            const endpoint = rt.relayEndpoint(index, t.socket, t.to) catch continue;
-            endpoint.socket.send(rt.io, &.{.{ .to = t.to, .data = t.data }});
-            continue;
+        const endpoint = if (t.socket >= net.first_relay)
+            rt.relayEndpoint(index, t.socket, t.to) catch continue
+        else
+            rt.slots.items[index].dedicated orelse rt.shared;
+        if (rt.outgoing_count > 0 and endpoint != rt.outgoing_endpoint) {
+            // A batch goes out through one socket; move this datagram into the next one.
+            rt.sendOutgoing();
+            @memcpy(rt.outgoing_data[0][0..t.data.len], t.data);
+            rt.queueOutgoing(endpoint, t.to, rt.outgoing_data[0][0..t.data.len]);
+        } else {
+            rt.queueOutgoing(endpoint, t.to, t.data);
         }
-        rt.addRoute(index, t.to);
-        rt.outgoing[rt.outgoing_count] = .{ .to = rt.toWire(t.to), .data = t.data };
-        rt.outgoing_count += 1;
+        if (endpoint == rt.shared) rt.addRoute(index, t.to);
     }
+}
+
+fn queueOutgoing(rt: *Runtime, endpoint: *Endpoint, to: IpAddress, data: []const u8) void {
+    rt.outgoing_endpoint = endpoint;
+    const relayed = endpoint.id >= net.first_relay;
+    rt.outgoing[rt.outgoing_count] = .{ .to = if (relayed) to else rt.toWire(to), .data = data };
+    rt.outgoing_count += 1;
 }
 
 fn relayEndpoint(rt: *Runtime, index: u32, socket: net.Socket, server: IpAddress) !*Endpoint {
@@ -457,19 +513,36 @@ fn relayEndpoint(rt: *Runtime, index: u32, socket: net.Socket, server: IpAddress
     if (which >= max_relays_per_peer) return error.TooManyRelays;
     if (slot.relays[which]) |endpoint| return endpoint;
 
-    const endpoint = try rt.allocator.create(Endpoint);
-    errdefer rt.allocator.destroy(endpoint);
     const any: IpAddress = if (server == .ip6) .{ .ip6 = .unspecified(0) } else .{ .ip4 = .unspecified(0) };
-    endpoint.* = .{ .socket = try .open(rt.io, any, false), .owner = index, .id = socket };
-    errdefer endpoint.socket.close(rt.io);
-    try rt.relays.append(rt.allocator, endpoint);
+    const endpoint = try rt.addEndpoint(any, false, index, socket);
     slot.relays[which] = endpoint;
     return endpoint;
 }
 
+fn addEndpoint(rt: *Runtime, bind: IpAddress, dual_stack: bool, owner: u32, id: net.Socket) !*Endpoint {
+    try rt.extra.ensureUnusedCapacity(rt.allocator, 1);
+    const endpoint = try rt.allocator.create(Endpoint);
+    errdefer rt.allocator.destroy(endpoint);
+    endpoint.* = .{ .socket = try .open(rt.io, bind, dual_stack), .owner = owner, .id = id };
+    rt.extra.appendAssumeCapacity(endpoint);
+    return endpoint;
+}
+
+fn removeEndpoint(rt: *Runtime, endpoint: *Endpoint) void {
+    if (rt.outgoing_endpoint == endpoint) rt.sendOutgoing();
+    for (rt.extra.items, 0..) |e, i| if (e == endpoint) {
+        _ = rt.extra.orderedRemove(i);
+        break;
+    };
+    endpoint.socket.close(rt.io);
+    rt.allocator.destroy(endpoint);
+}
+
 fn sendOutgoing(rt: *Runtime) void {
-    rt.shared.socket.send(rt.io, rt.outgoing[0..rt.outgoing_count]);
+    const endpoint = rt.outgoing_endpoint orelse return;
+    endpoint.socket.send(rt.io, rt.outgoing[0..rt.outgoing_count]);
     rt.outgoing_count = 0;
+    rt.outgoing_endpoint = null;
 }
 
 fn schedule(rt: *Runtime, index: u32, p: *Peer) void {

@@ -48,8 +48,8 @@ test "runtimes connect over loopback and exchange messages" {
     try pair.init();
     defer pair.deinit();
 
-    const ha = try pair.a.createPeer(.{ .certificate = &pair.certificate, .seed = undefined });
-    const hb = try pair.b.createPeer(.{ .certificate = &pair.certificate, .seed = undefined });
+    const ha = try pair.a.createPeer(.{ .certificate = &pair.certificate, .seed = undefined }, .{ .dedicated_socket = true });
+    const hb = try pair.b.createPeer(.{ .certificate = &pair.certificate, .seed = undefined }, .{});
     const a = pair.a.peer(ha).?;
     const b = pair.b.peer(hb).?;
     const reliable = try a.createChannel(.{ .label = "ReliableDataChannel" });
