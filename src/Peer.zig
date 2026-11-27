@@ -327,22 +327,27 @@ pub fn setRemoteDescription(p: *Peer, now: u64, kind: DescriptionKind, text: []c
     if (kind == .offer) p.agent.setRole(if (remote.ice_lite) .controlling else .controlled);
     if (remote.ice_lite) p.agent.setRole(.controlling);
 
-    if (p.remote_text) |old| p.allocator.free(old);
-    p.remote_text = copy;
-    p.remote = remote;
-    p.has_remote = true;
-
-    for (remote.remoteCandidates()) |c| p.agent.addRemoteCandidate(c) catch {};
+    for (remote.remoteCandidates()) |c| p.agent.addRemoteCandidate(c) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Candidates past the limit are ignored; the ones already taken suffice.
+        error.TooManyCandidates => break,
+    };
     if (remote.end_of_candidates) p.agent.endOfRemoteCandidates();
 
     if (!p.has_session) {
-        p.dtls_role = role;
         try p.session.init(p.allocator, p.config.certificate, role, p.random(), p.dtlsMtu());
         p.has_session = true;
+        p.dtls_role = role;
         p.config.sctp.remote_port = remote.sctp_port;
         p.assignStreams();
     }
     p.session.expectFingerprints(remote.remoteFingerprints());
+
+    // Nothing below fails, so the text changes owner exactly once.
+    if (p.remote_text) |old| p.allocator.free(old);
+    p.remote_text = copy;
+    p.remote = remote;
+    p.has_remote = true;
 
     if (p.state == .new) {
         p.state = .connecting;

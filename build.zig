@@ -23,6 +23,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     integration.addImport("rtc", rtc);
+    const options = b.addOptions();
+    options.addOption(usize, "fuzz_iterations", b.option(usize, "fuzz-iterations", "Inputs per fuzz target") orelse 5000);
+    integration.addOptions("options", options);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
 
     const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });

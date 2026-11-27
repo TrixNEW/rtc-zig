@@ -287,8 +287,25 @@ pub const Session = struct {
             if (s.role == .client) return;
             s.started = true;
         }
-        s.incoming = datagram;
+        const records = wholeRecords(datagram);
+        if (records.len == 0) return;
+        s.incoming = records;
         if (s.state == .handshaking) try s.advance();
+    }
+
+    /// Trims a datagram to its complete records. Mbed TLS fails the whole
+    /// session with an internal error when a datagram ends in a fragment
+    /// shorter than a record header, which anyone able to spoof the peer's
+    /// address could otherwise exploit; RFC 6347 says to drop such data.
+    fn wholeRecords(datagram: []const u8) []const u8 {
+        const header = 13;
+        var at: usize = 0;
+        while (datagram.len - at >= header) {
+            const len = std.mem.readInt(u16, datagram[at + 11 ..][0..2], .big);
+            if (datagram.len - at - header < len) break;
+            at += header + len;
+        }
+        return datagram[0..at];
     }
 
     /// Decrypts the next application record of the fed datagram into `buffer`.

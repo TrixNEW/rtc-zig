@@ -25,6 +25,7 @@ pub const socket_ip4 = @import("net.zig").host_ip4;
 pub const socket_ip6 = @import("net.zig").host_ip6;
 
 pub const sdp = @import("sdp.zig");
+pub const stun = @import("stun.zig");
 
 test {
     _ = @import("stun.zig");
