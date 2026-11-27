@@ -6,4 +6,5 @@ test {
     _ = @import("sdp.zig");
     _ = @import("ice.zig");
     _ = @import("turn.zig");
+    _ = @import("dtls.zig");
 }
