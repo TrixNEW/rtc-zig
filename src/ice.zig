@@ -349,7 +349,9 @@ pub const Agent = struct {
                 for (a.config.turn_servers) |server| {
                     if (net.isIp6(server.address) != base.ip6) continue;
                     const relay = try a.allocator.create(turn.Client);
-                    relay.* = turn.Client.init(a.allocator, a.random, base.socket, server);
+                    // Each allocation needs its own local socket; the server keys allocations by it.
+                    const socket = net.first_relay + @as(net.Socket, @intCast(a.relays.items.len));
+                    relay.* = turn.Client.init(a.allocator, a.random, socket, server);
                     a.relays.append(a.allocator, relay) catch |err| {
                         a.allocator.destroy(relay);
                         return err;

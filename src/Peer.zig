@@ -433,6 +433,10 @@ fn advance(p: *Peer, now: u64) void {
     };
     if (p.state == .closed or p.state == .failed or !p.has_session) return;
 
+    if (p.agent.selectedPath()) |path| {
+        // ChannelData framing costs 4 bytes instead of a 36-byte Send indication.
+        if (path.relay) |relay| relay.bindChannel(now, path.remote, &p.outbox) catch {};
+    }
     if (!p.session.started and p.dtls_role == .client and p.agent.selectedPath() != null) {
         p.session.start(now) catch return p.fail(.dtls_failed);
     }
