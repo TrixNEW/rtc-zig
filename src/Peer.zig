@@ -258,6 +258,7 @@ pub fn createOffer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
 /// Writes an answer to the remote offer and starts gathering.
 pub fn createAnswer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
     if (!p.has_remote or p.local_kind == .offer) return error.InvalidState;
+    if (p.local_kind == .answer) p.session_version += 1;
     p.local_kind = .answer;
     p.markDirty();
     try p.agent.gather(now);
@@ -323,6 +324,9 @@ pub fn setRemoteDescription(p: *Peer, now: u64, kind: DescriptionKind, text: []c
         if (existing != role) return error.InvalidState;
     }
 
+    // A new remote ufrag in an offer is an ICE restart, which the answer joins
+    // with fresh credentials of its own (RFC 8839 section 4.4.1.1.1).
+    if (kind == .offer and p.has_remote and !std.mem.eql(u8, p.remote.ice_ufrag, remote.ice_ufrag)) p.agent.restart();
     try p.agent.setRemoteCredentials(remote.ice_ufrag, remote.ice_pwd);
     if (kind == .offer) p.agent.setRole(if (remote.ice_lite) .controlling else .controlled);
     if (remote.ice_lite) p.agent.setRole(.controlling);

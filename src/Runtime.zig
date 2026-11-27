@@ -429,6 +429,16 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
     p.markDirty();
 }
 
+/// Re-registers a peer whose ICE restart changed its local ufrag.
+fn trackUfrag(rt: *Runtime, index: u32, p: *Peer) void {
+    const slot = &rt.slots.items[index];
+    const current = p.agent.localUfrag()[0..8].*;
+    if (std.mem.eql(u8, &slot.ufrag, &current)) return;
+    rt.ufrags.put(rt.allocator, current, index) catch return;
+    if (rt.ufrags.get(slot.ufrag) == index) _ = rt.ufrags.remove(slot.ufrag);
+    slot.ufrag = current;
+}
+
 fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
     const key: RouteKey = .of(address);
     const slot = &rt.slots.items[index];
@@ -467,6 +477,7 @@ fn flush(rt: *Runtime) !void {
             const slot = &rt.slots.items[index];
             const p = slot.peer orelse continue;
             p.clearDirty();
+            rt.trackUfrag(index, p);
             rt.drainTransmits(current, index, p);
             rt.schedule(index, p);
             if (!slot.has_events) {

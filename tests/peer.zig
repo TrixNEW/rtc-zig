@@ -55,8 +55,13 @@ const Network = struct {
     queue: std.ArrayList(Packet) = .empty,
     cert_a: rtc.Certificate,
     cert_b: rtc.Certificate,
+    socket: rtc.Socket = rtc.socket_ip4,
 
     fn init(n: *Network, seed: u64, config: rtc.Peer.Config) !void {
+        return n.initWith(seed, config, .{ "10.0.0.1", "10.0.0.2" });
+    }
+
+    fn initWith(n: *Network, seed: u64, config: rtc.Peer.Config, hosts: [2][]const u8) !void {
         n.* = .{ .a = undefined, .b = undefined, .prng = .init(seed), .cert_a = undefined, .cert_b = undefined };
         try n.cert_a.generate(n.prng.random());
         try n.cert_b.generate(n.prng.random());
@@ -68,10 +73,51 @@ const Network = struct {
         config_b.certificate = &n.cert_b;
         n.prng.random().bytes(&config_b.seed);
 
-        n.a = .{ .peer = try rtc.Peer.create(testing.allocator, config_a), .address = try rtc.IpAddress.parse("10.0.0.1", 40000) };
-        n.b = .{ .peer = try rtc.Peer.create(testing.allocator, config_b), .address = try rtc.IpAddress.parse("10.0.0.2", 50000) };
-        try n.a.peer.addHostCandidate(rtc.socket_ip4, n.a.address);
-        try n.b.peer.addHostCandidate(rtc.socket_ip4, n.b.address);
+        n.a = .{ .peer = try rtc.Peer.create(testing.allocator, config_a), .address = try rtc.IpAddress.parse(hosts[0], 40000) };
+        n.b = .{ .peer = try rtc.Peer.create(testing.allocator, config_b), .address = try rtc.IpAddress.parse(hosts[1], 50000) };
+        if (n.a.address == .ip6) n.socket = rtc.socket_ip6;
+        try n.a.peer.addHostCandidate(n.socket, n.a.address);
+        try n.b.peer.addHostCandidate(n.socket, n.b.address);
+    }
+
+    /// Like `negotiate`, but candidates travel separately, after the descriptions.
+    fn negotiateTrickle(n: *Network) !void {
+        var offer_buffer: [4096]u8 = undefined;
+        var offer: std.Io.Writer = .fixed(&offer_buffer);
+        try n.a.peer.createOffer(n.now, &offer);
+        var stripped_offer: [4096]u8 = undefined;
+        try n.b.peer.setRemoteDescription(n.now, .offer, withoutCandidates(offer.buffered(), &stripped_offer));
+
+        var answer_buffer: [4096]u8 = undefined;
+        var answer: std.Io.Writer = .fixed(&answer_buffer);
+        try n.b.peer.createAnswer(n.now, &answer);
+        var stripped_answer: [4096]u8 = undefined;
+        try n.a.peer.setRemoteDescription(n.now, .answer, withoutCandidates(answer.buffered(), &stripped_answer));
+
+        try trickle(n.a.peer, n.b.peer);
+        try trickle(n.b.peer, n.a.peer);
+    }
+
+    fn trickle(from: *rtc.Peer, to: *rtc.Peer) !void {
+        for (from.agent.localCandidates()) |*c| {
+            var line: [256]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&line);
+            try rtc.sdp.formatCandidate(c, &w);
+            try to.addRemoteCandidate(w.buffered());
+        }
+        to.endOfRemoteCandidates();
+    }
+
+    fn withoutCandidates(sdp: []const u8, out: []u8) []const u8 {
+        var len: usize = 0;
+        var lines = std.mem.splitSequence(u8, sdp, "\r\n");
+        while (lines.next()) |line| {
+            if (line.len == 0 or std.mem.startsWith(u8, line, "a=candidate") or std.mem.startsWith(u8, line, "a=end-of-candidates")) continue;
+            @memcpy(out[len..][0..line.len], line);
+            @memcpy(out[len + line.len ..][0..2], "\r\n");
+            len += line.len + 2;
+        }
+        return out[0..len];
     }
 
     fn deinit(n: *Network) void {
@@ -128,7 +174,7 @@ const Network = struct {
             }
             const p = n.queue.swapRemove(i);
             const to = if (p.to_a) &n.a else &n.b;
-            to.peer.handleReceive(n.now, rtc.socket_ip4, p.from, p.bytes[0..p.len]);
+            to.peer.handleReceive(n.now, n.socket, p.from, p.bytes[0..p.len]);
         }
         n.a.peer.handleTimeout(n.now);
         n.b.peer.handleTimeout(n.now);
@@ -344,4 +390,62 @@ test "connect timeout fails a peer that never hears back" {
         }
     }.f);
     try testing.expectEqual(rtc.Peer.CloseReason.timeout, n.a.closed.?);
+}
+
+fn deliversBothWays(n: *Network, channel: rtc.Peer.Channel, label: []const u8) !void {
+    const before = n.b.messages.items.len;
+    try n.a.peer.send(channel, label, false);
+    const Done = struct {
+        var target: usize = 0;
+        fn f(net: *Network) bool {
+            return net.b.messages.items.len >= target;
+        }
+    };
+    Done.target = before + 1;
+    try n.runUntil(10_000, Done.f);
+    try testing.expectEqualStrings(label, n.b.messages.items[before].data);
+}
+
+test "trickled candidates connect" {
+    var n: Network = undefined;
+    try n.init(8, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiateTrickle();
+    try n.runUntil(10_000, bothConnected);
+    try deliversBothWays(&n, channels[0], "trickled");
+}
+
+test "IPv6 peers connect" {
+    var n: Network = undefined;
+    try n.initWith(9, .{ .certificate = undefined, .seed = undefined }, .{ "fd00::1", "fd00::2" });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+    try deliversBothWays(&n, channels[0], "over IPv6");
+}
+
+test "ICE restart keeps the connection and consent alive" {
+    var n: Network = undefined;
+    try n.init(10, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+    const old_ufrag_a = n.a.peer.agent.localUfrag()[0..8].*;
+    const old_ufrag_b = n.b.peer.agent.localUfrag()[0..8].*;
+
+    n.a.peer.restartIce();
+    try n.negotiate();
+    try testing.expect(!std.mem.eql(u8, &old_ufrag_a, n.a.peer.agent.localUfrag()));
+    try testing.expect(!std.mem.eql(u8, &old_ufrag_b, n.b.peer.agent.localUfrag()));
+    try deliversBothWays(&n, channels[0], "after restart");
+
+    // Consent now runs on the new credentials; outlive the 30 s expiry to prove it.
+    const until = n.now + 40 * std.time.ns_per_s;
+    while (n.now < until) _ = try n.step();
+    try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
+    try testing.expectEqual(rtc.Peer.State.connected, n.b.peer.getState());
+    try deliversBothWays(&n, channels[0], "long after restart");
 }
