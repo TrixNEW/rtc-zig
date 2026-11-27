@@ -1,0 +1,113 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mbedtls = buildMbedtls(b, target, optimize);
+    const rtc = b.addModule("rtc", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    rtc.addImport("mbedtls", mbedtls.bindings);
+    rtc.linkLibrary(mbedtls.library);
+
+    const tests = b.addTest(.{ .root_module = rtc });
+    const test_step = b.step("test", "Run the unit tests");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+}
+
+const Mbedtls = struct {
+    library: *std.Build.Step.Compile,
+    bindings: *std.Build.Module,
+};
+
+fn buildMbedtls(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) Mbedtls {
+    const upstream = b.dependency("mbedtls", .{});
+    const config = b.path("src/dtls");
+
+    const module = b.createModule(.{
+        .target = target,
+        // Crypto stays optimized in Debug builds so handshakes in tests are not needlessly slow.
+        .optimize = if (optimize == .debug) .safe else optimize,
+        .link_libc = true,
+    });
+    module.addIncludePath(upstream.path("include"));
+    module.addIncludePath(config);
+    module.addCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
+    module.addCSourceFiles(.{
+        .root = upstream.path("library"),
+        .files = &mbedtls_sources,
+        .flags = &.{ "-std=c99", "-fno-sanitize=undefined" },
+    });
+    if (target.result.os.tag == .windows) module.linkSystemLibrary("ws2_32", .{});
+
+    const library = b.addLibrary(.{
+        .name = "mbedtls",
+        .root_module = module,
+        .linkage = .static,
+    });
+
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/dtls/mbedtls.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate.addIncludePath(upstream.path("include"));
+    translate.addIncludePath(config);
+    translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
+
+    return .{ .library = library, .bindings = translate.createModule() };
+}
+
+const mbedtls_sources = [_][]const u8{
+    "aes.c",
+    "aesce.c",
+    "aesni.c",
+    "asn1parse.c",
+    "asn1write.c",
+    "bignum.c",
+    "bignum_core.c",
+    "chacha20.c",
+    "chachapoly.c",
+    "cipher.c",
+    "cipher_wrap.c",
+    "constant_time.c",
+    "ecdh.c",
+    "ecdsa.c",
+    "ecp.c",
+    "ecp_curves.c",
+    "gcm.c",
+    "hmac_drbg.c",
+    "md.c",
+    "oid.c",
+    "pk.c",
+    "pk_ecc.c",
+    "pk_wrap.c",
+    "pkparse.c",
+    "pkwrite.c",
+    "platform.c",
+    "platform_util.c",
+    "poly1305.c",
+    "rsa.c",
+    "rsa_alt_helpers.c",
+    "sha256.c",
+    "sha512.c",
+    "ssl_ciphersuites.c",
+    "ssl_client.c",
+    "ssl_msg.c",
+    "ssl_tls.c",
+    "ssl_tls12_client.c",
+    "ssl_tls12_server.c",
+    "x509.c",
+    "x509_create.c",
+    "x509_crt.c",
+    "x509write.c",
+    "x509write_crt.c",
+};
