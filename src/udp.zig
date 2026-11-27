@@ -70,7 +70,8 @@ const PosixSocket = struct {
         var at: usize = 0;
         while (at < messages.len) {
             const n = @min(messages.len - at, batch.len);
-            for (messages[at..][0..n], batch[0..n]) |m, *o| o.* = .{ .address = &m.to, .data_ptr = m.data.ptr, .data_len = m.data.len };
+            // By pointer: the kernel reads each address after the loop is done.
+            for (messages[at..][0..n], batch[0..n]) |*m, *o| o.* = .{ .address = &m.to, .data_ptr = m.data.ptr, .data_len = m.data.len };
             var sent: usize = 0;
             while (sent < n) {
                 const result = io.operate(.{ .net_send = .{ .socket_handle = s.socket.handle, .messages = batch[sent..n], .flags = .{} } }) catch return;
@@ -241,4 +242,24 @@ test "loopback round trip" {
     try std.testing.expectEqualStrings("two", out[1].data);
     try std.testing.expect(out[0].from.eql(&a.local));
     try std.testing.expectEqual(@as(usize, 0), try b.receive(io, 0, &out, &buffer));
+}
+
+test "a batch reaches every destination" {
+    var threaded: Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var a = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    defer a.close(io);
+    var b = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    defer b.close(io);
+    var c = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    defer c.close(io);
+
+    a.send(io, &.{ .{ .to = b.local, .data = "for b" }, .{ .to = c.local, .data = "for c" } });
+    var out: [4]Incoming = undefined;
+    var buffer: [4 * net.max_datagram]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try b.receive(io, std.time.ns_per_s, &out, &buffer));
+    try std.testing.expectEqualStrings("for b", out[0].data);
+    try std.testing.expectEqual(@as(usize, 1), try c.receive(io, std.time.ns_per_s, &out, &buffer));
+    try std.testing.expectEqualStrings("for c", out[0].data);
 }
