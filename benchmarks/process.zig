@@ -29,11 +29,15 @@ pub fn residentBytes() u64 {
     }
     if (builtin.os.tag != .linux) return 0;
     // statm: size resident shared ... in pages.
+    const linux = std.os.linux;
     var buffer: [128]u8 = undefined;
-    const fd = std.posix.openatZ(std.posix.AT.FDCWD, "/proc/self/statm", .{}, 0) catch return 0;
-    defer std.posix.close(fd);
-    const len = std.posix.read(fd, &buffer) catch return 0;
-    var fields = std.mem.tokenizeScalar(u8, buffer[0..len], ' ');
+    const opened = linux.open("/proc/self/statm", .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return 0;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const read = linux.read(fd, &buffer, buffer.len);
+    if (linux.errno(read) != .SUCCESS) return 0;
+    var fields = std.mem.tokenizeScalar(u8, buffer[0..read], ' ');
     _ = fields.next();
     const pages = std.fmt.parseInt(u64, fields.next() orelse return 0, 10) catch return 0;
     return pages * std.heap.pageSize();
