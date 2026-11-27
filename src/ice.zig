@@ -690,7 +690,12 @@ pub const Agent = struct {
         }
     }
 
-    fn addReflexive(a: *Agent, base: u8, mapped: IpAddress, server: IpAddress) !void {
+    pub fn addServerReflexive(a: *Agent, socket: net.Socket, mapped: IpAddress) error{OutOfMemory}!void {
+        const base = a.baseIndex(socket, null) orelse return;
+        try a.addReflexive(base, mapped, mapped);
+    }
+
+    fn addReflexive(a: *Agent, base: u8, mapped: IpAddress, server: IpAddress) error{OutOfMemory}!void {
         for (a.local.items) |c| {
             if (c.address.eql(&mapped)) return;
         }

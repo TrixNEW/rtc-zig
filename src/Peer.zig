@@ -85,6 +85,11 @@ pub const Event = union(enum) {
     closed: CloseReason,
 };
 
+pub const Notify = struct {
+    context: *anyopaque,
+    call: *const fn (context: *anyopaque, peer: *Peer) void,
+};
+
 pub const SendError = error{ InvalidState, MessageTooLarge, WouldBlock, OutOfMemory };
 
 pub const ChannelInfo = struct {
@@ -157,6 +162,13 @@ connect_deadline: ?u64 = null,
 close_deadline: ?u64 = null,
 plain: [net.max_datagram]u8 = undefined,
 
+/// Called once when the peer goes from idle to having work for its driver,
+/// so an event loop can track dirty peers without scanning all of them.
+notify: ?Notify = null,
+dirty: bool = false,
+/// Free for the driver, for example an index into its own tables.
+user: usize = 0,
+
 datagrams_sent: u64 = 0,
 datagrams_received: u64 = 0,
 bytes_sent: u64 = 0,
@@ -197,6 +209,19 @@ fn random(p: *Peer) std.Random {
 fn emit(p: *Peer, event: Event) void {
     // Events are drained by the caller after each call, so this stays small.
     p.events.append(p.allocator, event) catch {};
+    p.markDirty();
+}
+
+/// Records that the driver must poll this peer again.
+pub fn markDirty(p: *Peer) void {
+    if (p.dirty) return;
+    p.dirty = true;
+    if (p.notify) |n| n.call(n.context, p);
+}
+
+/// Clears the flag behind `notify`; the driver calls this before flushing.
+pub fn clearDirty(p: *Peer) void {
+    p.dirty = false;
 }
 
 pub fn getState(p: *const Peer) State {
@@ -212,12 +237,19 @@ pub fn addHostCandidate(p: *Peer, socket: net.Socket, address: IpAddress) Alloca
     try p.agent.addHost(socket, address);
 }
 
+/// Advertises the public address of a host socket, learned once for a socket
+/// shared by many peers instead of by each peer asking a STUN server.
+pub fn addReflexiveCandidate(p: *Peer, socket: net.Socket, mapped: IpAddress) Allocator.Error!void {
+    try p.agent.addServerReflexive(socket, mapped);
+}
+
 /// Writes an offer and starts gathering. Call `writeLocalDescription` later
 /// for a version that includes candidates gathered since.
 pub fn createOffer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
     if (p.local_kind == .answer or (p.has_remote and p.local_kind == null)) return error.InvalidState;
     if (p.local_kind == .offer) p.session_version += 1;
     p.local_kind = .offer;
+    p.markDirty();
     p.agent.setRole(.controlling);
     try p.agent.gather(now);
     try p.writeLocalDescription(w);
@@ -227,6 +259,7 @@ pub fn createOffer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
 pub fn createAnswer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
     if (!p.has_remote or p.local_kind == .offer) return error.InvalidState;
     p.local_kind = .answer;
+    p.markDirty();
     try p.agent.gather(now);
     try p.writeLocalDescription(w);
 }
@@ -315,6 +348,7 @@ pub fn setRemoteDescription(p: *Peer, now: u64, kind: DescriptionKind, text: []c
         p.state = .connecting;
         p.connect_deadline = now + @as(u64, p.config.connect_timeout_ms) * ms;
     }
+    p.markDirty();
     p.advance(now);
 }
 
@@ -328,6 +362,7 @@ fn dtlsMtu(p: *const Peer) u16 {
 pub fn addRemoteCandidate(p: *Peer, line: []const u8) !void {
     const candidate = try sdp.parseCandidate(line);
     try p.agent.addRemoteCandidate(candidate);
+    p.markDirty();
 }
 
 pub fn endOfRemoteCandidates(p: *Peer) void {
@@ -559,6 +594,7 @@ pub fn createChannel(p: *Peer, options: channel.Options) error{ InvalidState, To
         p.assignStream(index);
     }
     if (p.state == .connected) p.openChannels();
+    p.markDirty();
     return p.handleOf(index);
 }
 
@@ -745,10 +781,14 @@ pub fn send(p: *Peer, ch: Channel, data: []const u8, binary: bool) SendError!voi
         .max_retransmits = slot.max_retransmits,
         .lifetime_ms = if (slot.max_lifetime_ms) |l| l else null,
     }) catch |err| return switch (err) {
-        error.WouldBlock => error.WouldBlock,
+        error.WouldBlock => {
+            p.markDirty();
+            return error.WouldBlock;
+        },
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidState, error.InvalidStream => error.InvalidState,
     };
+    p.markDirty();
 }
 
 /// Closes a channel: queued messages are sent, then its stream is reset.
@@ -765,6 +805,7 @@ pub fn closeChannel(p: *Peer, ch: Channel) void {
     slot.state = .closing;
     const stream = slot.stream orelse return p.closeSlot(ch.index);
     p.association.resetStream(stream) catch {};
+    p.markDirty();
 }
 
 pub fn channelInfo(p: *Peer, ch: Channel) ?ChannelInfo {
@@ -802,6 +843,7 @@ pub fn close(p: *Peer, now: u64) void {
             p.state = .closing;
             p.close_deadline = now + @as(u64, p.config.close_timeout_ms) * ms;
             p.association.shutdown();
+            p.markDirty();
         },
         else => p.abort(),
     }

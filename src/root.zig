@@ -4,6 +4,7 @@
 //! UDP sockets for callers that do not bring their own event loop.
 
 pub const Peer = @import("Peer.zig");
+pub const Runtime = @import("Runtime.zig");
 pub const Certificate = @import("dtls.zig").Certificate;
 pub const DtlsRole = @import("dtls.zig").Role;
 
@@ -37,4 +38,5 @@ test {
     _ = @import("sctp/inbound.zig");
     _ = @import("sctp/tests.zig");
     _ = @import("Peer.zig");
+    _ = @import("udp.zig");
 }
