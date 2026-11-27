@@ -83,14 +83,14 @@ func residentBytes() uint64 {
 }
 
 type pair struct {
-	a, b                    *webrtc.PeerConnection
-	reliableA, unreliableA  *webrtc.DataChannel
-	reliableB, unreliableB  atomic.Pointer[webrtc.DataChannel]
-	started, ready          time.Time
-	readyOnce               sync.Once
-	done                    chan struct{}
-	openOnB                 atomic.Int32
-	onMessage               atomic.Pointer[func(*webrtc.DataChannel, webrtc.DataChannelMessage)]
+	a, b                   *webrtc.PeerConnection
+	reliableA, unreliableA *webrtc.DataChannel
+	reliableB, unreliableB atomic.Pointer[webrtc.DataChannel]
+	started, ready         time.Time
+	readyOnce              sync.Once
+	done                   chan struct{}
+	openOnB                atomic.Int32
+	onMessage              atomic.Pointer[func(*webrtc.DataChannel, webrtc.DataChannelMessage)]
 }
 
 func newPair() *pair {
