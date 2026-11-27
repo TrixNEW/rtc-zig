@@ -1,0 +1,1084 @@
+//! Sans-I/O ICE agent (RFC 8445) for a single data stream with one component,
+//! including ICE-lite, trickle (RFC 8838), and consent freshness (RFC 7675).
+//!
+//! Local candidates are grouped by base. A base is one local socket, so all
+//! host candidates advertised on that socket share it; replies are matched by
+//! (base, remote address) rather than by the exact local IP they arrived on.
+
+const std = @import("std");
+const net = @import("net.zig");
+const stun = @import("stun.zig");
+const turn = @import("turn.zig");
+const IpAddress = net.IpAddress;
+const Allocator = std.mem.Allocator;
+
+const ms = std.time.ns_per_ms;
+
+pub const Foundation = struct {
+    pub const capacity = 32;
+
+    bytes: [capacity]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn init(text: []const u8) Foundation {
+        var f: Foundation = .{ .len = @intCast(@min(text.len, capacity)) };
+        @memcpy(f.bytes[0..f.len], text[0..f.len]);
+        return f;
+    }
+
+    pub fn slice(f: *const Foundation) []const u8 {
+        return f.bytes[0..f.len];
+    }
+};
+
+pub const Candidate = struct {
+    kind: Kind,
+    address: IpAddress,
+    priority: u32,
+    foundation: Foundation,
+    related: ?IpAddress = null,
+
+    pub const Kind = enum { host, srflx, prflx, relay };
+
+    pub fn computePriority(kind: Kind, local_preference: u16) u32 {
+        const type_preference: u32 = switch (kind) {
+            .host => 126,
+            .prflx => 110,
+            .srflx => 100,
+            .relay => 0,
+        };
+        return (type_preference << 24) | (@as(u32, local_preference) << 8) | 255;
+    }
+};
+
+pub const Role = enum { controlling, controlled };
+
+pub const State = enum { new, checking, connected, disconnected, failed, closed };
+
+pub const Config = struct {
+    lite: bool = false,
+    stun_servers: []const IpAddress = &.{},
+    turn_servers: []const turn.Server = &.{},
+    /// Pacing between ordinary checks (Ta). RFC 8445 recommends 50 ms.
+    check_interval_ms: u32 = 50,
+    max_remote_candidates: u16 = 32,
+    max_pairs: u16 = 64,
+    consent_interval_ms: u32 = 5000,
+    consent_timeout_ms: u32 = 30000,
+};
+
+pub const Event = union(enum) {
+    candidate: Candidate,
+    gathering_complete,
+    state: State,
+};
+
+/// Where application data goes: from `socket` to `remote`, through the TURN
+/// allocation in `relay` when it is set.
+pub const Path = struct {
+    socket: net.Socket,
+    remote: IpAddress,
+    relay: ?*turn.Client,
+};
+
+const initial_rto_ms = 250;
+const max_rto_ms = 3000;
+const max_check_attempts = 7;
+const max_gather_attempts = 4;
+/// How long the controlling agent waits for a better pair before nominating.
+const nomination_wait_ms = 100;
+
+const Credential = struct {
+    bytes: [256]u8 = undefined,
+    len: u16 = 0,
+
+    fn init(text: []const u8) Credential {
+        var c: Credential = .{ .len = @intCast(text.len) };
+        @memcpy(c.bytes[0..text.len], text);
+        return c;
+    }
+
+    fn slice(c: *const Credential) []const u8 {
+        return c.bytes[0..c.len];
+    }
+};
+
+const Base = struct {
+    socket: net.Socket,
+    ip6: bool,
+    local_preference: u16,
+    /// Set for relayed bases.
+    relay: ?*turn.Client = null,
+    address: IpAddress,
+};
+
+const Pair = struct {
+    base: u8,
+    remote: u16,
+    priority: u64,
+    state: enum { waiting, in_progress, succeeded, failed } = .waiting,
+    /// Controlling: the next check carries USE-CANDIDATE. Controlled: the peer
+    /// asked to nominate this pair, which takes effect once a check succeeds.
+    nominate: bool = false,
+    nominated: bool = false,
+    attempts: u8 = 0,
+    transaction: stun.TransactionId = undefined,
+    retransmit_at: u64 = 0,
+};
+
+const Gather = struct {
+    base: u8,
+    server: IpAddress,
+    transaction: stun.TransactionId,
+    attempts: u8 = 0,
+    retransmit_at: u64 = 0,
+    done: bool = false,
+};
+
+pub const Agent = struct {
+    allocator: Allocator,
+    random: std.Random,
+    config: Config,
+
+    role: Role,
+    tie_breaker: u64,
+    local_ufrag: Credential,
+    local_pwd: Credential,
+    remote_ufrag: ?Credential = null,
+    remote_pwd: ?Credential = null,
+    remote_complete: bool = false,
+
+    bases: std.ArrayList(Base) = .empty,
+    local: std.ArrayList(Candidate) = .empty,
+    remote: std.ArrayList(Candidate) = .empty,
+    pairs: std.ArrayList(Pair) = .empty,
+    gathers: std.ArrayList(Gather) = .empty,
+    relays: std.ArrayList(*turn.Client) = .empty,
+    gathering: enum { new, gathering, complete } = .new,
+
+    state: State = .new,
+    now: u64 = 0,
+    selected: ?u16 = null,
+    next_check_at: u64 = 0,
+    nominate_at: ?u64 = null,
+    consent_at: u64 = 0,
+    consent_expires: u64 = 0,
+    last_response: u64 = 0,
+    consent_transactions: [2]stun.TransactionId = @splat(@splat(0)),
+
+    events: std.ArrayList(Event) = .empty,
+
+    pub fn init(allocator: Allocator, random: std.Random, config: Config, role: Role) Agent {
+        var agent: Agent = .{
+            .allocator = allocator,
+            .random = random,
+            .config = config,
+            .role = if (config.lite) .controlled else role,
+            .tie_breaker = random.int(u64),
+            .local_ufrag = undefined,
+            .local_pwd = undefined,
+        };
+        agent.generateCredentials();
+        return agent;
+    }
+
+    pub fn deinit(a: *Agent) void {
+        for (a.relays.items) |relay| {
+            relay.deinit();
+            a.allocator.destroy(relay);
+        }
+        a.relays.deinit(a.allocator);
+        a.bases.deinit(a.allocator);
+        a.local.deinit(a.allocator);
+        a.remote.deinit(a.allocator);
+        a.pairs.deinit(a.allocator);
+        a.gathers.deinit(a.allocator);
+        a.events.deinit(a.allocator);
+    }
+
+    fn generateCredentials(a: *Agent) void {
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        var ufrag: [8]u8 = undefined;
+        var pwd: [24]u8 = undefined;
+        for (&ufrag) |*c| c.* = alphabet[a.random.uintLessThan(u8, alphabet.len)];
+        for (&pwd) |*c| c.* = alphabet[a.random.uintLessThan(u8, alphabet.len)];
+        a.local_ufrag = .init(&ufrag);
+        a.local_pwd = .init(&pwd);
+    }
+
+    pub fn localUfrag(a: *const Agent) []const u8 {
+        return a.local_ufrag.slice();
+    }
+
+    pub fn localPwd(a: *const Agent) []const u8 {
+        return a.local_pwd.slice();
+    }
+
+    pub fn localCandidates(a: *const Agent) []const Candidate {
+        return a.local.items;
+    }
+
+    pub fn gatheringComplete(a: *const Agent) bool {
+        return a.gathering == .complete;
+    }
+
+    pub fn pollEvent(a: *Agent) ?Event {
+        if (a.events.items.len == 0) return null;
+        return a.events.orderedRemove(0);
+    }
+
+    fn emit(a: *Agent, event: Event) void {
+        // The queue is drained by the owner after every call, so it stays tiny.
+        a.events.append(a.allocator, event) catch {};
+    }
+
+    fn setState(a: *Agent, state: State) void {
+        if (a.state == state or a.state == .closed) return;
+        a.state = state;
+        a.emit(.{ .state = state });
+    }
+
+    pub fn setRole(a: *Agent, role: Role) void {
+        if (a.config.lite or a.role == role) return;
+        a.role = role;
+        a.recomputePriorities();
+    }
+
+    /// Starts over with fresh local credentials (RFC 8445 section 9). The
+    /// current path keeps carrying data until the new checks select another.
+    pub fn restart(a: *Agent) void {
+        a.generateCredentials();
+        a.remote_ufrag = null;
+        a.remote_pwd = null;
+        a.remote_complete = false;
+    }
+
+    pub fn setRemoteCredentials(a: *Agent, ufrag: []const u8, pwd: []const u8) error{InvalidCredentials}!void {
+        if (ufrag.len == 0 or ufrag.len > 256 or pwd.len == 0 or pwd.len > 256) return error.InvalidCredentials;
+        if (a.remote_ufrag) |current| {
+            if (std.mem.eql(u8, current.slice(), ufrag) and std.mem.eql(u8, a.remote_pwd.?.slice(), pwd)) return;
+        }
+
+        // New remote credentials mean a restart, so earlier checks are meaningless now.
+        const previous = if (a.selected) |index| a.pairs.items[index] else null;
+        const previous_remote = if (previous) |p| a.remote.items[p.remote] else null;
+        a.pairs.clearRetainingCapacity();
+        a.remote.clearRetainingCapacity();
+        a.selected = null;
+        a.nominate_at = null;
+        a.remote_complete = false;
+        a.remote_ufrag = .init(ufrag);
+        a.remote_pwd = .init(pwd);
+
+        if (previous) |p| {
+            // Keep the old path usable through the restart as an unconfirmed remote.
+            a.remote.appendAssumeCapacity(previous_remote.?);
+            a.pairs.appendAssumeCapacity(.{ .base = p.base, .remote = 0, .priority = p.priority, .state = .succeeded });
+            a.selected = 0;
+        }
+    }
+
+    pub fn addRemoteCandidate(a: *Agent, candidate: Candidate) error{ OutOfMemory, TooManyCandidates }!void {
+        if (candidate.kind == .prflx) return;
+        for (a.remote.items) |*existing| {
+            if (existing.address.eql(&candidate.address)) {
+                if (existing.kind == .prflx) existing.* = candidate;
+                return;
+            }
+        }
+        if (a.remote.items.len >= a.config.max_remote_candidates) return error.TooManyCandidates;
+        try a.remote.append(a.allocator, candidate);
+        try a.formPairs(@intCast(a.remote.items.len - 1));
+        if (a.state == .new and a.remote_pwd != null) a.setState(.checking);
+    }
+
+    pub fn endOfRemoteCandidates(a: *Agent) void {
+        a.remote_complete = true;
+    }
+
+    /// Advertises `address` as a host candidate reachable through `socket`.
+    pub fn addHost(a: *Agent, socket: net.Socket, address: IpAddress) error{OutOfMemory}!void {
+        const base = try a.baseFor(socket, address);
+        for (a.local.items) |existing| {
+            if (existing.address.eql(&address)) return;
+        }
+        const local_preference = a.bases.items[base].local_preference -| @as(u16, @intCast(a.local.items.len));
+        var foundation_buffer: [16]u8 = undefined;
+        const candidate: Candidate = .{
+            .kind = .host,
+            .address = address,
+            .priority = Candidate.computePriority(.host, local_preference),
+            .foundation = .init(foundationOf(&foundation_buffer, .host, address, null)),
+        };
+        try a.local.append(a.allocator, candidate);
+        a.emit(.{ .candidate = candidate });
+        try a.formPairsForBase(base);
+    }
+
+    fn baseFor(a: *Agent, socket: net.Socket, address: IpAddress) error{OutOfMemory}!u8 {
+        for (a.bases.items, 0..) |base, i| {
+            if (base.socket == socket and base.relay == null) return @intCast(i);
+        }
+        const ip6 = net.isIp6(address);
+        try a.bases.append(a.allocator, .{
+            .socket = socket,
+            .ip6 = ip6,
+            .local_preference = @as(u16, if (ip6) 60000 else 50000) - @as(u16, @intCast(a.bases.items.len)) * 100,
+            .address = address,
+        });
+        return @intCast(a.bases.items.len - 1);
+    }
+
+    /// Starts server-reflexive and relayed gathering from every host base.
+    pub fn gather(a: *Agent, now: u64) !void {
+        if (a.gathering != .new) return;
+        a.gathering = .gathering;
+        a.now = now;
+        if (!a.config.lite) {
+            for (a.bases.items, 0..) |base, i| {
+                if (base.relay != null) continue;
+                for (a.config.stun_servers) |server| {
+                    if (net.isIp6(server) != base.ip6) continue;
+                    var gather_entry: Gather = .{ .base = @intCast(i), .server = server, .transaction = undefined };
+                    a.random.bytes(&gather_entry.transaction);
+                    gather_entry.retransmit_at = now;
+                    try a.gathers.append(a.allocator, gather_entry);
+                }
+                for (a.config.turn_servers) |server| {
+                    if (net.isIp6(server.address) != base.ip6) continue;
+                    const relay = try a.allocator.create(turn.Client);
+                    relay.* = turn.Client.init(a.allocator, a.random, base.socket, server);
+                    a.relays.append(a.allocator, relay) catch |err| {
+                        a.allocator.destroy(relay);
+                        return err;
+                    };
+                }
+            }
+        }
+        a.checkGatheringDone();
+    }
+
+    fn checkGatheringDone(a: *Agent) void {
+        if (a.gathering != .gathering) return;
+        for (a.gathers.items) |g| if (!g.done) return;
+        for (a.relays.items) |relay| if (relay.state == .allocating) return;
+        a.gathering = .complete;
+        a.emit(.gathering_complete);
+    }
+
+    fn formPairs(a: *Agent, remote: u16) error{OutOfMemory}!void {
+        for (a.bases.items, 0..) |_, base| try a.addPair(@intCast(base), remote);
+    }
+
+    fn formPairsForBase(a: *Agent, base: u8) error{OutOfMemory}!void {
+        for (a.remote.items, 0..) |_, remote| try a.addPair(base, @intCast(remote));
+    }
+
+    fn addPair(a: *Agent, base: u8, remote: u16) error{OutOfMemory}!void {
+        if (a.bases.items[base].ip6 != net.isIp6(a.remote.items[remote].address)) return;
+        if (a.findPair(base, remote) != null) return;
+        if (a.pairs.items.len >= a.config.max_pairs) {
+            // Replace the lowest-priority pair that has not been tried yet.
+            var lowest: ?usize = null;
+            for (a.pairs.items, 0..) |p, i| {
+                if (p.state != .waiting or a.selected == @as(?u16, @intCast(i))) continue;
+                if (lowest == null or p.priority < a.pairs.items[lowest.?].priority) lowest = i;
+            }
+            const victim = lowest orelse return;
+            const candidate = a.pairPriority(base, remote);
+            if (candidate <= a.pairs.items[victim].priority) return;
+            a.pairs.items[victim] = .{ .base = base, .remote = remote, .priority = candidate };
+            return;
+        }
+        try a.pairs.append(a.allocator, .{ .base = base, .remote = remote, .priority = a.pairPriority(base, remote) });
+    }
+
+    fn findPair(a: *const Agent, base: u8, remote: u16) ?u16 {
+        for (a.pairs.items, 0..) |p, i| {
+            if (p.base == base and p.remote == remote) return @intCast(i);
+        }
+        return null;
+    }
+
+    fn localPriority(a: *const Agent, base: u8) u32 {
+        const b = a.bases.items[base];
+        return Candidate.computePriority(if (b.relay != null) .relay else .host, b.local_preference);
+    }
+
+    fn pairPriority(a: *const Agent, base: u8, remote: u16) u64 {
+        const local: u64 = a.localPriority(base);
+        const peer: u64 = a.remote.items[remote].priority;
+        const g, const d = if (a.role == .controlling) .{ local, peer } else .{ peer, local };
+        return (@min(g, d) << 32) + 2 * @max(g, d) + @intFromBool(g > d);
+    }
+
+    fn recomputePriorities(a: *Agent) void {
+        for (a.pairs.items) |*p| p.priority = a.pairPriority(p.base, p.remote);
+    }
+
+    pub fn selectedPath(a: *const Agent) ?Path {
+        const index = a.selected orelse return null;
+        if (a.state == .failed or a.state == .closed) return null;
+        const p = a.pairs.items[index];
+        const base = a.bases.items[p.base];
+        return .{ .socket = base.socket, .remote = a.remote.items[p.remote].address, .relay = base.relay };
+    }
+
+    /// Finds the relayed base whose TURN client owns `socket`.
+    pub fn relayFor(a: *const Agent, socket: net.Socket, from: IpAddress) ?*turn.Client {
+        for (a.relays.items) |relay| {
+            if (relay.socket == socket and relay.server.address.eql(&from)) return relay;
+        }
+        return null;
+    }
+
+    /// Feeds a STUN message that arrived on `socket` from `from`, or on a relayed
+    /// base when `relay` is set (in which case `from` is the peer address).
+    pub fn handleStun(
+        a: *Agent,
+        now: u64,
+        socket: net.Socket,
+        relay: ?*turn.Client,
+        from: IpAddress,
+        m: *const stun.Message,
+        outbox: *net.Outbox,
+    ) !void {
+        if (a.state == .closed) return;
+        a.now = now;
+        if (relay == null) {
+            if (a.relayFor(socket, from)) |client| {
+                try client.handleResponse(now, m, outbox);
+                try a.afterRelayProgress();
+                return;
+            }
+        }
+
+        const base = a.baseIndex(socket, relay) orelse return;
+        switch (m.class) {
+            .request => try a.handleRequest(now, base, from, m, outbox),
+            .success, .failure => try a.handleResponse(now, base, from, m, outbox),
+            .indication => {},
+        }
+    }
+
+    fn baseIndex(a: *const Agent, socket: net.Socket, relay: ?*turn.Client) ?u8 {
+        for (a.bases.items, 0..) |base, i| {
+            if (relay != null) {
+                if (base.relay == relay) return @intCast(i);
+            } else if (base.socket == socket and base.relay == null) {
+                return @intCast(i);
+            }
+        }
+        return null;
+    }
+
+    fn afterRelayProgress(a: *Agent) !void {
+        for (a.relays.items) |relay| {
+            if (relay.state != .allocated or relay.announced) continue;
+            relay.announced = true;
+            const address = relay.relayed orelse continue;
+            try a.bases.append(a.allocator, .{
+                .socket = relay.socket,
+                .ip6 = net.isIp6(address),
+                .local_preference = 40000 - @as(u16, @intCast(a.bases.items.len)) * 100,
+                .relay = relay,
+                .address = address,
+            });
+            const base: u8 = @intCast(a.bases.items.len - 1);
+            var foundation_buffer: [16]u8 = undefined;
+            const candidate: Candidate = .{
+                .kind = .relay,
+                .address = address,
+                .priority = a.localPriority(base),
+                .foundation = .init(foundationOf(&foundation_buffer, .relay, address, relay.server.address)),
+                .related = relay.mapped,
+            };
+            try a.local.append(a.allocator, candidate);
+            a.emit(.{ .candidate = candidate });
+            try a.formPairsForBase(base);
+        }
+        a.checkGatheringDone();
+    }
+
+    fn handleRequest(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message, outbox: *net.Outbox) !void {
+        if (m.method != .binding or !m.has_fingerprint) return;
+
+        // Unauthenticated requests get no answer, so a spoofed source cannot use us to reflect traffic.
+        const username = m.username orelse return;
+        const colon = std.mem.indexOfScalar(u8, username, ':') orelse return;
+        if (!std.mem.eql(u8, username[0..colon], a.local_ufrag.slice())) return;
+        if (a.remote_ufrag) |remote| {
+            if (!std.mem.eql(u8, username[colon + 1 ..], remote.slice())) return;
+        }
+        if (!m.verifyIntegrity(a.local_pwd.slice())) return;
+
+        if (!a.config.lite) {
+            if (a.role == .controlling and m.ice_controlling != null) {
+                if (a.tie_breaker >= m.ice_controlling.?) return a.respond(base, from, m, 487, outbox);
+                a.setRole(.controlled);
+            } else if (a.role == .controlled and m.ice_controlled != null) {
+                if (a.tie_breaker >= m.ice_controlled.?) {
+                    a.setRole(.controlling);
+                } else return a.respond(base, from, m, 487, outbox);
+            }
+        }
+        try a.respond(base, from, m, null, outbox);
+
+        const remote = try a.remoteFor(from, m.priority orelse 0);
+        try a.addPair(base, remote);
+        const index = a.findPair(base, remote) orelse return;
+        const pair = &a.pairs.items[index];
+
+        if (a.config.lite) {
+            // A lite agent never checks, so an authenticated request is what validates the pair.
+            pair.state = .succeeded;
+            if (m.use_candidate) {
+                pair.nominated = true;
+                a.select(now, index);
+            } else if (a.selected == null) {
+                a.select(now, index);
+            }
+            if (a.selected == index) a.refreshConsent(now);
+            return;
+        }
+
+        if (m.use_candidate and a.role == .controlled) {
+            if (pair.state == .succeeded) {
+                pair.nominated = true;
+                a.select(now, index);
+            } else {
+                pair.nominate = true;
+            }
+        }
+
+        // Triggered check (RFC 8445 section 7.3.1.4).
+        switch (pair.state) {
+            .waiting, .failed => {
+                pair.attempts = 0;
+                try a.sendCheck(now, index, outbox);
+            },
+            .in_progress, .succeeded => {},
+        }
+    }
+
+    fn remoteFor(a: *Agent, address: IpAddress, priority: u32) !u16 {
+        for (a.remote.items, 0..) |c, i| {
+            if (c.address.eql(&address)) return @intCast(i);
+        }
+        if (a.remote.items.len >= a.config.max_remote_candidates) return error.TooManyCandidates;
+        var foundation_buffer: [16]u8 = undefined;
+        try a.remote.append(a.allocator, .{
+            .kind = .prflx,
+            .address = address,
+            .priority = priority,
+            .foundation = .init(foundationOf(&foundation_buffer, .prflx, address, null)),
+        });
+        return @intCast(a.remote.items.len - 1);
+    }
+
+    fn respond(a: *Agent, base: u8, to: IpAddress, request: *const stun.Message, error_code: ?u16, outbox: *net.Outbox) !void {
+        const space = try outbox.reserve(a.allocator, 160);
+        const class: stun.Class = if (error_code == null) .success else .failure;
+        var b = try stun.Builder.init(space, .binding, class, &request.transaction_id);
+        if (error_code) |code| {
+            try b.addErrorCode(code, "Role Conflict");
+        } else {
+            try b.addXorAddress(.xor_mapped_address, to);
+        }
+        try b.addIntegrity(a.local_pwd.slice());
+        try b.addFingerprint();
+        try a.commit(base, to, b.finish().len, outbox);
+    }
+
+    /// Commits a STUN message written at the start of the reserved space,
+    /// wrapping it for TURN when the base is relayed.
+    fn commit(a: *Agent, base: u8, to: IpAddress, len: usize, outbox: *net.Outbox) !void {
+        const b = a.bases.items[base];
+        if (b.relay) |relay| {
+            const space = outbox.bytes.unusedCapacitySlice();
+            var copy: [512]u8 = undefined;
+            @memcpy(copy[0..len], space[0..len]);
+            return relay.sendTo(a.now, to, copy[0..len], outbox);
+        }
+        outbox.commit(b.socket, to, len);
+    }
+
+    fn handleResponse(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message, outbox: *net.Outbox) !void {
+        if (m.method != .binding) return;
+
+        for (a.gathers.items) |*g| {
+            if (g.done or !std.mem.eql(u8, &g.transaction, &m.transaction_id)) continue;
+            if (g.base != base or !g.server.eql(&from)) return;
+            g.done = true;
+            if (m.class == .success) {
+                if (m.xor_mapped_address orelse m.mapped_address) |mapped| try a.addReflexive(g.base, mapped, g.server);
+            }
+            a.checkGatheringDone();
+            return;
+        }
+
+        const pwd = if (a.remote_pwd) |p| p.slice() else return;
+        if (!m.has_fingerprint or !m.verifyIntegrity(pwd)) return;
+
+        for (a.consent_transactions) |id| {
+            if (!std.mem.eql(u8, &id, &m.transaction_id)) continue;
+            const index = a.selected orelse return;
+            const p = a.pairs.items[index];
+            if (m.class != .success or p.base != base or !a.remote.items[p.remote].address.eql(&from)) return;
+            a.refreshConsent(now);
+            return;
+        }
+
+        const index = for (a.pairs.items, 0..) |p, i| {
+            if (p.state == .in_progress and std.mem.eql(u8, &p.transaction, &m.transaction_id)) break i;
+        } else return;
+        const pair = &a.pairs.items[index];
+
+        // Responses must come back on the same 5-tuple the check went out on.
+        if (pair.base != base or !a.remote.items[pair.remote].address.eql(&from)) {
+            pair.state = .failed;
+            a.checkFailure();
+            return;
+        }
+
+        if (m.class == .failure) {
+            if (m.error_code == 487) {
+                a.setRole(if (a.role == .controlling) .controlled else .controlling);
+                pair.state = .waiting;
+                pair.attempts = 0;
+                try a.sendCheck(now, @intCast(index), outbox);
+            } else {
+                pair.state = .failed;
+                a.checkFailure();
+            }
+            return;
+        }
+
+        pair.state = .succeeded;
+        a.last_response = now;
+        const sent_nomination = pair.nominate;
+        if (a.role == .controlling) {
+            if (sent_nomination) {
+                pair.nominated = true;
+                a.select(now, @intCast(index));
+            } else if (!a.hasNomination()) {
+                a.scheduleNomination(now);
+            }
+        } else {
+            if (sent_nomination) {
+                pair.nominated = true;
+                a.select(now, @intCast(index));
+            } else if (a.selected == null) {
+                // Data may flow on a valid pair before the controlling side nominates one.
+                a.select(now, @intCast(index));
+            }
+        }
+    }
+
+    fn addReflexive(a: *Agent, base: u8, mapped: IpAddress, server: IpAddress) !void {
+        for (a.local.items) |c| {
+            if (c.address.eql(&mapped)) return;
+        }
+        var foundation_buffer: [16]u8 = undefined;
+        const candidate: Candidate = .{
+            .kind = .srflx,
+            .address = mapped,
+            .priority = Candidate.computePriority(.srflx, a.bases.items[base].local_preference),
+            .foundation = .init(foundationOf(&foundation_buffer, .srflx, a.bases.items[base].address, server)),
+            .related = a.bases.items[base].address,
+        };
+        try a.local.append(a.allocator, candidate);
+        a.emit(.{ .candidate = candidate });
+    }
+
+    fn hasNomination(a: *const Agent) bool {
+        for (a.pairs.items) |p| {
+            if (p.nominated or p.nominate) return true;
+        }
+        return false;
+    }
+
+    fn scheduleNomination(a: *Agent, now: u64) void {
+        const best = a.bestSucceeded() orelse return;
+        for (a.pairs.items) |p| {
+            if ((p.state == .waiting or p.state == .in_progress) and p.priority > a.pairs.items[best].priority) {
+                if (a.nominate_at == null) a.nominate_at = now + nomination_wait_ms * ms;
+                return;
+            }
+        }
+        a.nominate_at = now;
+    }
+
+    fn bestSucceeded(a: *const Agent) ?u16 {
+        var best: ?u16 = null;
+        for (a.pairs.items, 0..) |p, i| {
+            if (p.state != .succeeded) continue;
+            if (best == null or p.priority > a.pairs.items[best.?].priority) best = @intCast(i);
+        }
+        return best;
+    }
+
+    fn select(a: *Agent, now: u64, index: u16) void {
+        if (a.selected) |current| {
+            const p = a.pairs.items[current];
+            // A nominated pair only gives way to a better nominated pair.
+            if (current == index) {
+                a.setState(.connected);
+                return;
+            }
+            if (p.nominated and !a.pairs.items[index].nominated) return;
+            if (p.nominated and p.priority >= a.pairs.items[index].priority) return;
+        }
+        a.selected = index;
+        a.refreshConsent(now);
+        a.consent_at = now + a.consentInterval();
+        a.setState(.connected);
+    }
+
+    fn refreshConsent(a: *Agent, now: u64) void {
+        a.last_response = now;
+        a.consent_expires = now + @as(u64, a.config.consent_timeout_ms) * ms;
+        if (a.state == .disconnected) a.setState(.connected);
+    }
+
+    fn consentInterval(a: *Agent) u64 {
+        // RFC 7675 section 5.1: randomize between 0.8 and 1.2 of the period.
+        const base: u64 = @as(u64, a.config.consent_interval_ms) * ms;
+        return base * 8 / 10 + a.random.uintLessThan(u64, base * 4 / 10 + 1);
+    }
+
+    fn checkFailure(a: *Agent) void {
+        if (a.selected != null or !a.remote_complete or a.gathering != .complete) return;
+        for (a.pairs.items) |p| {
+            if (p.state != .failed) return;
+        }
+        a.setState(.failed);
+    }
+
+    fn sendCheck(a: *Agent, now: u64, index: u16, outbox: *net.Outbox) !void {
+        const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
+        const pair = &a.pairs.items[index];
+        if (pair.attempts == 0) a.random.bytes(&pair.transaction);
+        pair.state = .in_progress;
+        pair.attempts += 1;
+        const rto: u64 = @min(@as(u64, initial_rto_ms) << @intCast(pair.attempts - 1), max_rto_ms);
+        pair.retransmit_at = now + rto * ms;
+
+        try a.writeCheck(pair.base, a.remote.items[pair.remote].address, &pair.transaction, remote_ufrag, pair.nominate, outbox);
+    }
+
+    fn writeCheck(
+        a: *Agent,
+        base: u8,
+        to: IpAddress,
+        transaction: *const stun.TransactionId,
+        remote_ufrag: []const u8,
+        use_candidate: bool,
+        outbox: *net.Outbox,
+    ) !void {
+        const space = try outbox.reserve(a.allocator, 512);
+        var b = try stun.Builder.init(space, .binding, .request, transaction);
+        var username: [513]u8 = undefined;
+        const name = std.fmt.bufPrint(&username, "{s}:{s}", .{ remote_ufrag, a.local_ufrag.slice() }) catch unreachable;
+        try b.add(.username, name);
+        try b.addU32(.priority, Candidate.computePriority(.prflx, a.bases.items[base].local_preference));
+        if (a.role == .controlling) {
+            try b.addU64(.ice_controlling, a.tie_breaker);
+            if (use_candidate) try b.addFlag(.use_candidate);
+        } else {
+            try b.addU64(.ice_controlled, a.tie_breaker);
+        }
+        try b.addIntegrity(a.remote_pwd.?.slice());
+        try b.addFingerprint();
+        try a.commit(base, to, b.finish().len, outbox);
+    }
+
+    pub fn timeout(a: *const Agent) ?u64 {
+        if (a.state == .closed) return null;
+        var next: ?u64 = null;
+        const consider = struct {
+            fn f(current: *?u64, at: u64) void {
+                if (current.* == null or at < current.*.?) current.* = at;
+            }
+        }.f;
+
+        for (a.gathers.items) |g| {
+            if (!g.done) consider(&next, g.retransmit_at);
+        }
+        for (a.relays.items) |relay| {
+            if (relay.timeout()) |at| consider(&next, at);
+        }
+        if (a.config.lite) {
+            if (a.selected != null) consider(&next, a.consent_expires);
+            return next;
+        }
+        if (a.remote_ufrag != null) {
+            for (a.pairs.items) |p| {
+                if (p.state == .in_progress) consider(&next, p.retransmit_at);
+                if (p.state == .waiting and !a.hasNomination()) consider(&next, a.next_check_at);
+            }
+        }
+        if (a.nominate_at) |at| consider(&next, at);
+        if (a.selected != null) {
+            consider(&next, a.consent_at);
+            consider(&next, a.consent_expires);
+        }
+        return next;
+    }
+
+    pub fn handleTimeout(a: *Agent, now: u64, outbox: *net.Outbox) !void {
+        if (a.state == .closed) return;
+        a.now = now;
+
+        for (a.gathers.items) |*g| {
+            if (g.done or now < g.retransmit_at) continue;
+            if (g.attempts == max_gather_attempts) {
+                g.done = true;
+                continue;
+            }
+            g.attempts += 1;
+            g.retransmit_at = now + (@as(u64, initial_rto_ms) << @intCast(g.attempts - 1)) * ms;
+            const space = try outbox.reserve(a.allocator, 64);
+            var b = try stun.Builder.init(space, .binding, .request, &g.transaction);
+            try b.addFingerprint();
+            outbox.commit(a.bases.items[g.base].socket, g.server, b.finish().len);
+        }
+        for (a.relays.items) |relay| try relay.handleTimeout(now, outbox);
+        try a.afterRelayProgress();
+        a.checkGatheringDone();
+
+        if (a.selected != null and now >= a.consent_expires) {
+            // RFC 7675 section 5.1: stop sending once consent is gone.
+            a.setState(.failed);
+            return;
+        }
+
+        if (!a.config.lite) {
+            try a.runChecks(now, outbox);
+            if (a.selected != null and now >= a.consent_at) try a.sendConsent(now, outbox);
+        }
+        if (a.selected != null and a.state == .connected and
+            now - a.last_response > 2 * @as(u64, a.config.consent_interval_ms) * ms)
+        {
+            a.setState(.disconnected);
+        }
+    }
+
+    fn runChecks(a: *Agent, now: u64, outbox: *net.Outbox) !void {
+        if (a.remote_ufrag == null) return;
+
+        for (a.pairs.items, 0..) |*p, i| {
+            if (p.state != .in_progress or now < p.retransmit_at) continue;
+            if (p.attempts >= max_check_attempts) {
+                p.state = .failed;
+                if (p.nominate and a.role == .controlling) {
+                    p.nominate = false;
+                    a.scheduleNomination(now);
+                }
+                a.checkFailure();
+                continue;
+            }
+            try a.sendCheck(now, @intCast(i), outbox);
+        }
+
+        if (a.nominate_at) |at| {
+            if (now >= at and a.role == .controlling) {
+                a.nominate_at = null;
+                if (a.bestSucceeded()) |best| {
+                    const p = &a.pairs.items[best];
+                    p.nominate = true;
+                    p.attempts = 0;
+                    try a.sendCheck(now, best, outbox);
+                }
+            }
+        }
+
+        if (a.hasNomination() or now < a.next_check_at) return;
+        var best: ?u16 = null;
+        for (a.pairs.items, 0..) |p, i| {
+            if (p.state != .waiting) continue;
+            if (best == null or p.priority > a.pairs.items[best.?].priority) best = @intCast(i);
+        }
+        if (best) |index| {
+            a.pairs.items[index].attempts = 0;
+            try a.sendCheck(now, index, outbox);
+            a.next_check_at = now + @as(u64, a.config.check_interval_ms) * ms;
+        }
+    }
+
+    fn sendConsent(a: *Agent, now: u64, outbox: *net.Outbox) !void {
+        const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
+        const p = a.pairs.items[a.selected.?];
+        a.consent_transactions[1] = a.consent_transactions[0];
+        a.random.bytes(&a.consent_transactions[0]);
+        a.consent_at = now + a.consentInterval();
+        try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, false, outbox);
+    }
+
+    pub fn close(a: *Agent, outbox: *net.Outbox) void {
+        for (a.relays.items) |relay| relay.deallocate(outbox);
+        a.setState(.closed);
+    }
+};
+
+fn foundationOf(buffer: *[16]u8, kind: Candidate.Kind, base: IpAddress, server: ?IpAddress) []const u8 {
+    var hash = std.hash.Wyhash.init(@backingInt(kind));
+    switch (base) {
+        .ip4 => |ip| hash.update(&ip.bytes),
+        .ip6 => |ip| hash.update(&ip.bytes),
+    }
+    if (server) |s| switch (s) {
+        .ip4 => |ip| hash.update(&ip.bytes),
+        .ip6 => |ip| hash.update(&ip.bytes),
+    };
+    return std.fmt.bufPrint(buffer, "{d}", .{@as(u32, @truncate(hash.final()))}) catch unreachable;
+}
+
+const testing = std.testing;
+
+const TestNet = struct {
+    a: *Agent,
+    b: *Agent,
+    a_out: net.Outbox = .init(64),
+    b_out: net.Outbox = .init(64),
+    a_address: IpAddress,
+    b_address: IpAddress,
+    now: u64 = 0,
+    /// Percentage of datagrams lost.
+    loss: u8 = 0,
+    rng: std.Random.DefaultPrng = .init(99),
+
+    fn deinit(t: *TestNet) void {
+        t.a_out.deinit(testing.allocator);
+        t.b_out.deinit(testing.allocator);
+    }
+
+    fn deliver(t: *TestNet, from: *net.Outbox, from_address: IpAddress, to: *Agent, to_out: *net.Outbox) !void {
+        var buffer: [net.max_datagram]u8 = undefined;
+        while (from.pop(&buffer)) |datagram| {
+            if (t.rng.random().uintLessThan(u8, 100) < t.loss) continue;
+            const m = try stun.parse(datagram.data);
+            try to.handleStun(t.now, datagram.socket, null, from_address, &m, to_out);
+        }
+    }
+
+    fn run(t: *TestNet, until_ns: u64) !void {
+        while (t.now < until_ns) {
+            try t.deliver(&t.a_out, t.a_address, t.b, &t.b_out);
+            try t.deliver(&t.b_out, t.b_address, t.a, &t.a_out);
+            const next = @min(t.a.timeout() orelse until_ns, t.b.timeout() orelse until_ns);
+            if (t.a_out.isEmpty() and t.b_out.isEmpty()) t.now = @max(t.now, @min(next, until_ns));
+            if (t.a.timeout()) |at| if (at <= t.now) try t.a.handleTimeout(t.now, &t.a_out);
+            if (t.b.timeout()) |at| if (at <= t.now) try t.b.handleTimeout(t.now, &t.b_out);
+            if (t.a.state == .connected and t.b.state == .connected and
+                t.a.selected != null and t.a.pairs.items[t.a.selected.?].nominated and
+                t.b.selected != null and t.b.pairs.items[t.b.selected.?].nominated) return;
+        }
+    }
+};
+
+fn connectAgents(a: *Agent, b: *Agent, a_address: IpAddress, b_address: IpAddress, loss: u8) !TestNet {
+    try a.addHost(net.host_ip4, a_address);
+    try b.addHost(net.host_ip4, b_address);
+    try a.gather(0);
+    try b.gather(0);
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+    try a.addRemoteCandidate(b.localCandidates()[0]);
+    a.endOfRemoteCandidates();
+    // The controlled side learns nothing in advance and must discover a peer-reflexive remote.
+    var t: TestNet = .{ .a = a, .b = b, .a_address = a_address, .b_address = b_address, .loss = loss };
+    try t.run(20 * std.time.ns_per_s);
+    return t;
+}
+
+test "full agents connect and nominate" {
+    var seed = std.Random.DefaultPrng.init(1);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    try testing.expectEqual(State.connected, a.state);
+    try testing.expectEqual(State.connected, b.state);
+    try testing.expect(a.selectedPath().?.remote.eql(&t.b_address));
+    try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
+    try testing.expectEqual(Candidate.Kind.prflx, b.remote.items[0].kind);
+}
+
+test "role conflict resolves to one controlling agent" {
+    var seed = std.Random.DefaultPrng.init(2);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer b.deinit();
+    try b.addHost(net.host_ip4, try IpAddress.parse("10.0.0.2", 2000));
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+    try b.addRemoteCandidate(.{
+        .kind = .host,
+        .address = try IpAddress.parse("10.0.0.1", 1000),
+        .priority = Candidate.computePriority(.host, 1),
+        .foundation = .init("x"),
+    });
+
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    try testing.expect(a.role != b.role);
+    try testing.expectEqual(State.connected, a.state);
+    try testing.expectEqual(State.connected, b.state);
+}
+
+test "connects despite loss" {
+    var seed = std.Random.DefaultPrng.init(3);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 30);
+    defer t.deinit();
+    try testing.expectEqual(State.connected, a.state);
+    try testing.expectEqual(State.connected, b.state);
+}
+
+test "lite agent answers and follows nomination" {
+    var seed = std.Random.DefaultPrng.init(4);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{ .lite = true }, .controlling);
+    defer b.deinit();
+    try testing.expectEqual(Role.controlled, b.role);
+
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    try testing.expectEqual(State.connected, b.state);
+    try testing.expect(b.pairs.items[b.selected.?].nominated);
+}
+
+test "consent expires without responses" {
+    var seed = std.Random.DefaultPrng.init(5);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    try testing.expectEqual(State.connected, a.state);
+
+    // The peer disappears: nothing is delivered any more.
+    var saw_disconnected = false;
+    const start = t.now;
+    while (t.now < start + 40 * std.time.ns_per_s and a.state != .failed) {
+        t.now = a.timeout().?;
+        try a.handleTimeout(t.now, &t.a_out);
+        var sink: [net.max_datagram]u8 = undefined;
+        while (t.a_out.pop(&sink)) |_| {}
+        if (a.state == .disconnected) saw_disconnected = true;
+    }
+    try testing.expect(saw_disconnected);
+    try testing.expectEqual(State.failed, a.state);
+    try testing.expect(t.now - start <= 31 * std.time.ns_per_s);
+}

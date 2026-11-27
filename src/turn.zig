@@ -1,0 +1,362 @@
+//! TURN client over UDP (RFC 8656): allocation with long-term credentials,
+//! permissions, channel binding, and refreshes. One client owns one
+//! allocation and therefore needs its own local socket, since the server
+//! identifies allocations by the client's transport address.
+
+const std = @import("std");
+const net = @import("net.zig");
+const stun = @import("stun.zig");
+const IpAddress = net.IpAddress;
+const Allocator = std.mem.Allocator;
+
+const ms = std.time.ns_per_ms;
+const s = std.time.ns_per_s;
+
+pub const Server = struct {
+    address: IpAddress,
+    username: []const u8,
+    password: []const u8,
+};
+
+pub const Inbound = struct {
+    peer: IpAddress,
+    data: []const u8,
+};
+
+const initial_rto_ms = 250;
+const max_attempts = 6;
+const permission_refresh = 240 * s;
+const channel_refresh = 540 * s;
+const max_permissions = 16;
+const first_channel: u16 = 0x4000;
+
+const Text = struct {
+    bytes: [256]u8 = undefined,
+    len: u16 = 0,
+
+    fn set(t: *Text, value: []const u8) bool {
+        if (value.len > t.bytes.len) return false;
+        t.len = @intCast(value.len);
+        @memcpy(t.bytes[0..value.len], value);
+        return true;
+    }
+
+    fn slice(t: *const Text) []const u8 {
+        return t.bytes[0..t.len];
+    }
+};
+
+const Permission = struct {
+    peer: IpAddress,
+    installed: bool = false,
+    refresh_at: u64 = 0,
+    channel: ?u16 = null,
+    channel_bound: bool = false,
+    channel_refresh_at: u64 = 0,
+};
+
+const Request = struct {
+    kind: enum { allocate, refresh, permission, channel_bind },
+    transaction: stun.TransactionId,
+    permission: u8 = 0,
+    attempts: u8 = 0,
+    retransmit_at: u64 = 0,
+};
+
+pub const Client = struct {
+    allocator: Allocator,
+    random: std.Random,
+    socket: net.Socket,
+    server: Server,
+
+    state: enum { allocating, allocated, failed, closed } = .allocating,
+    /// Set by the ICE agent once the relayed candidate has been advertised.
+    announced: bool = false,
+    relayed: ?IpAddress = null,
+    mapped: ?IpAddress = null,
+    realm: Text = .{},
+    nonce: Text = .{},
+    key: ?[16]u8 = null,
+    refresh_at: u64 = 0,
+
+    permissions: std.ArrayList(Permission) = .empty,
+    requests: std.ArrayList(Request) = .empty,
+    started: bool = false,
+
+    pub fn init(allocator: Allocator, random: std.Random, socket: net.Socket, server: Server) Client {
+        return .{ .allocator = allocator, .random = random, .socket = socket, .server = server };
+    }
+
+    pub fn deinit(c: *Client) void {
+        c.permissions.deinit(c.allocator);
+        c.requests.deinit(c.allocator);
+    }
+
+    pub fn timeout(c: *const Client) ?u64 {
+        if (c.state == .failed or c.state == .closed) return null;
+        if (!c.started) return 0;
+        var next: ?u64 = null;
+        for (c.requests.items) |r| {
+            if (next == null or r.retransmit_at < next.?) next = r.retransmit_at;
+        }
+        if (c.state != .allocated) return next;
+        if (next == null or c.refresh_at < next.?) next = c.refresh_at;
+        for (c.permissions.items) |p| {
+            if (p.installed and p.refresh_at < next.?) next = p.refresh_at;
+            if (p.channel_bound and p.channel_refresh_at < next.?) next = p.channel_refresh_at;
+        }
+        return next;
+    }
+
+    pub fn handleTimeout(c: *Client, now: u64, outbox: *net.Outbox) !void {
+        if (c.state == .failed or c.state == .closed) return;
+        if (!c.started) {
+            c.started = true;
+            try c.request(now, .allocate, 0, outbox);
+        }
+
+        var i: usize = 0;
+        while (i < c.requests.items.len) {
+            const r = &c.requests.items[i];
+            if (now < r.retransmit_at) {
+                i += 1;
+                continue;
+            }
+            if (r.attempts == max_attempts) {
+                const kind = r.kind;
+                _ = c.requests.swapRemove(i);
+                if (kind == .allocate or kind == .refresh) c.state = .failed;
+                continue;
+            }
+            try c.send(now, r, outbox);
+            i += 1;
+        }
+
+        if (c.state != .allocated) return;
+        if (now >= c.refresh_at and !c.pending(.refresh, 0)) try c.request(now, .refresh, 0, outbox);
+        for (c.permissions.items, 0..) |p, index| {
+            if (p.installed and now >= p.refresh_at and !c.pending(.permission, index))
+                try c.request(now, .permission, @intCast(index), outbox);
+            if (p.channel_bound and now >= p.channel_refresh_at and !c.pending(.channel_bind, index))
+                try c.request(now, .channel_bind, @intCast(index), outbox);
+        }
+    }
+
+    fn pending(c: *const Client, kind: @FieldType(Request, "kind"), permission: usize) bool {
+        for (c.requests.items) |r| {
+            if (r.kind == kind and r.permission == permission) return true;
+        }
+        return false;
+    }
+
+    fn request(c: *Client, now: u64, kind: @FieldType(Request, "kind"), permission: u8, outbox: *net.Outbox) !void {
+        var r: Request = .{ .kind = kind, .transaction = undefined, .permission = permission };
+        c.random.bytes(&r.transaction);
+        try c.requests.append(c.allocator, r);
+        try c.send(now, &c.requests.items[c.requests.items.len - 1], outbox);
+    }
+
+    fn send(c: *Client, now: u64, r: *Request, outbox: *net.Outbox) !void {
+        r.attempts += 1;
+        r.retransmit_at = now + (@as(u64, initial_rto_ms) << @intCast(r.attempts - 1)) * ms;
+
+        const space = try outbox.reserve(c.allocator, 512);
+        const method: stun.Method = switch (r.kind) {
+            .allocate => .allocate,
+            .refresh => .refresh,
+            .permission => .create_permission,
+            .channel_bind => .channel_bind,
+        };
+        var b = try stun.Builder.init(space, method, .request, &r.transaction);
+        switch (r.kind) {
+            .allocate => try b.addU32(.requested_transport, 17 << 24),
+            .refresh => {},
+            .permission => try b.addXorAddress(.xor_peer_address, c.permissions.items[r.permission].peer),
+            .channel_bind => {
+                const p = c.permissions.items[r.permission];
+                try b.addU32(.channel_number, @as(u32, p.channel.?) << 16);
+                try b.addXorAddress(.xor_peer_address, p.peer);
+            },
+        }
+        if (c.key) |key| {
+            try b.add(.username, c.server.username);
+            try b.add(.realm, c.realm.slice());
+            try b.add(.nonce, c.nonce.slice());
+            try b.addIntegrity(&key);
+        }
+        try b.addFingerprint();
+        outbox.commit(c.socket, c.server.address, b.finish().len);
+    }
+
+    pub fn handleResponse(c: *Client, now: u64, m: *const stun.Message, outbox: *net.Outbox) !void {
+        if (m.class != .success and m.class != .failure) return;
+        const index = for (c.requests.items, 0..) |r, i| {
+            if (std.mem.eql(u8, &r.transaction, &m.transaction_id)) break i;
+        } else return;
+
+        // Only the first 401 may be unauthenticated; everything after must carry our key.
+        if (c.key) |key| {
+            if (!m.verifyIntegrity(&key) and !(m.class == .failure and (m.error_code == 401 or m.error_code == 438))) return;
+        }
+        const r = c.requests.swapRemove(index);
+
+        if (m.class == .failure) {
+            const code = m.error_code orelse 0;
+            if ((code == 401 and c.key == null) or code == 438) {
+                const realm = m.realm orelse return c.fail(r);
+                const nonce = m.nonce orelse return c.fail(r);
+                if (!c.realm.set(realm) or !c.nonce.set(nonce)) return c.fail(r);
+                c.key = stun.longTermKey(c.server.username, realm, c.server.password);
+                return c.request(now, r.kind, r.permission, outbox);
+            }
+            return c.fail(r);
+        }
+
+        switch (r.kind) {
+            .allocate => {
+                c.relayed = m.xor_relayed_address orelse return c.fail(r);
+                c.mapped = m.xor_mapped_address;
+                c.state = .allocated;
+                c.refresh_at = now + refreshDelay(m.lifetime orelse 600);
+            },
+            .refresh => c.refresh_at = now + refreshDelay(m.lifetime orelse 600),
+            .permission => {
+                const p = &c.permissions.items[r.permission];
+                p.installed = true;
+                p.refresh_at = now + permission_refresh;
+            },
+            .channel_bind => {
+                const p = &c.permissions.items[r.permission];
+                p.channel_bound = true;
+                p.channel_refresh_at = now + channel_refresh;
+            },
+        }
+    }
+
+    fn fail(c: *Client, r: Request) void {
+        switch (r.kind) {
+            .allocate, .refresh => c.state = .failed,
+            .permission => c.permissions.items[r.permission].installed = false,
+            .channel_bind => c.permissions.items[r.permission].channel = null,
+        }
+    }
+
+    fn refreshDelay(lifetime: u32) u64 {
+        return @as(u64, @max(lifetime, 120) - 60) * s;
+    }
+
+    fn permissionFor(c: *Client, now: u64, peer: IpAddress, outbox: *net.Outbox) !?u8 {
+        for (c.permissions.items, 0..) |p, i| {
+            if (net.sameHost(p.peer, peer) and p.peer.getPort() == peer.getPort()) return @intCast(i);
+        }
+        if (c.permissions.items.len >= max_permissions) return null;
+        try c.permissions.append(c.allocator, .{ .peer = peer });
+        const index: u8 = @intCast(c.permissions.items.len - 1);
+        try c.request(now, .permission, index, outbox);
+        return index;
+    }
+
+    /// Binds a channel to `peer` so data uses 4-byte ChannelData framing
+    /// instead of Send indications.
+    pub fn bindChannel(c: *Client, now: u64, peer: IpAddress, outbox: *net.Outbox) !void {
+        if (c.state != .allocated) return;
+        const index = (try c.permissionFor(now, peer, outbox)) orelse return;
+        const p = &c.permissions.items[index];
+        if (p.channel != null) return;
+        p.channel = first_channel + index;
+        try c.request(now, .channel_bind, index, outbox);
+    }
+
+    /// Queues a control datagram for `peer` through the allocation.
+    pub fn sendTo(c: *Client, now: u64, peer: IpAddress, data: []const u8, outbox: *net.Outbox) !void {
+        if (c.state != .allocated) return;
+        // Permissions are installed lazily; the first few checks may be dropped
+        // by the server until it is, and ICE retransmits them.
+        _ = try c.permissionFor(now, peer, outbox);
+        const space = try outbox.reserve(c.allocator, data.len + headroomFor(peer) + 4);
+        @memcpy(space[c.headroom(peer)..][0..data.len], data);
+        outbox.commit(c.socket, c.server.address, c.wrap(space, data.len, peer));
+    }
+
+    /// Bytes to leave in front of a payload for `wrap`.
+    pub fn headroom(c: *const Client, peer: IpAddress) usize {
+        if (c.boundChannel(peer) != null) return 4;
+        return headroomFor(peer);
+    }
+
+    fn headroomFor(peer: IpAddress) usize {
+        return stun.header_len + (if (net.isIp6(peer)) @as(usize, 24) else 12) + 4;
+    }
+
+    fn boundChannel(c: *const Client, peer: IpAddress) ?u16 {
+        for (c.permissions.items) |p| {
+            if (p.channel_bound and p.peer.eql(&peer)) return p.channel;
+        }
+        return null;
+    }
+
+    /// Frames a payload that was written at `buffer[headroom(peer)..]`, returning
+    /// the datagram length. The buffer needs three spare bytes for padding.
+    pub fn wrap(c: *const Client, buffer: []u8, payload_len: usize, peer: IpAddress) usize {
+        if (c.boundChannel(peer)) |channel| {
+            std.mem.writeInt(u16, buffer[0..2], channel, .big);
+            std.mem.writeInt(u16, buffer[2..4], @intCast(payload_len), .big);
+            return 4 + payload_len;
+        }
+
+        var transaction: stun.TransactionId = undefined;
+        c.random.bytes(&transaction);
+        var b = stun.Builder.init(buffer, .send, .indication, &transaction) catch unreachable;
+        b.addXorAddress(.xor_peer_address, peer) catch unreachable;
+        // The DATA attribute header lands right in front of the payload, so it stays in place.
+        std.mem.writeInt(u16, buffer[b.len..][0..2], @backingInt(stun.Attribute.data), .big);
+        std.mem.writeInt(u16, buffer[b.len + 2 ..][0..2], @intCast(payload_len), .big);
+        const padded = std.mem.alignForward(usize, payload_len, 4);
+        @memset(buffer[b.len + 4 + payload_len ..][0 .. padded - payload_len], 0);
+        const total = b.len + 4 + padded;
+        std.mem.writeInt(u16, buffer[2..4], @intCast(total - stun.header_len), .big);
+        return total;
+    }
+
+    /// Extracts relayed data from a datagram the server sent, or returns null
+    /// when it is a STUN response for the client itself.
+    pub fn unwrap(c: *const Client, bytes: []const u8) ?Inbound {
+        if (bytes.len >= 4 and bytes[0] >= 0x40 and bytes[0] <= 0x4F) {
+            const channel = std.mem.readInt(u16, bytes[0..2], .big);
+            const len = std.mem.readInt(u16, bytes[2..4], .big);
+            if (bytes.len - 4 < len) return null;
+            for (c.permissions.items) |p| {
+                if (p.channel_bound and p.channel == channel) return .{ .peer = p.peer, .data = bytes[4..][0..len] };
+            }
+            return null;
+        }
+        const m = stun.parse(bytes) catch return null;
+        if (m.method != .data or m.class != .indication) return null;
+        const peer = m.xor_peer_address orelse return null;
+        // Data indications from peers we never gave permission to are not ours.
+        for (c.permissions.items) |p| {
+            if (net.sameHost(p.peer, peer)) return .{ .peer = peer, .data = m.data orelse return null };
+        }
+        return null;
+    }
+
+    pub fn deallocate(c: *Client, outbox: *net.Outbox) void {
+        if (c.state != .allocated) {
+            c.state = .closed;
+            return;
+        }
+        c.state = .closed;
+        const key = c.key orelse return;
+        var transaction: stun.TransactionId = undefined;
+        c.random.bytes(&transaction);
+        const space = outbox.reserve(c.allocator, 512) catch return;
+        var b = stun.Builder.init(space, .refresh, .request, &transaction) catch return;
+        b.addU32(.lifetime, 0) catch return;
+        b.add(.username, c.server.username) catch return;
+        b.add(.realm, c.realm.slice()) catch return;
+        b.add(.nonce, c.nonce.slice()) catch return;
+        b.addIntegrity(&key) catch return;
+        b.addFingerprint() catch return;
+        outbox.commit(c.socket, c.server.address, b.finish().len);
+    }
+};

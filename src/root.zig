@@ -1,8 +1,9 @@
 const std = @import("std");
-const mbedtls = @import("mbedtls");
 
-test "mbedtls links" {
-    var ssl: mbedtls.mbedtls_ssl_context = undefined;
-    mbedtls.mbedtls_ssl_init(&ssl);
-    mbedtls.mbedtls_ssl_free(&ssl);
+test {
+    _ = @import("stun.zig");
+    _ = @import("net.zig");
+    _ = @import("sdp.zig");
+    _ = @import("ice.zig");
+    _ = @import("turn.zig");
 }
