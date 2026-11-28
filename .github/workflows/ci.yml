@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        optimize: [Debug, ReleaseSafe, ReleaseFast]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - run: zig fmt --check src tests interop benchmarks examples build.zig
+        if: matrix.optimize == 'Debug'
+      - run: zig build test -Doptimize=${{ matrix.optimize }} -Dfuzz-iterations=20000
+
+  interop:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - run: zig build interop
