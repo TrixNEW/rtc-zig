@@ -14,11 +14,14 @@ const Io = std.Io;
 const ms = std.time.ns_per_ms;
 const s = std.time.ns_per_s;
 
+var output_io: Io = undefined;
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len < 3) return error.Usage;
     const gpa = std.heap.smp_allocator;
     const io = init.io;
+    output_io = io;
 
     var seed: [32]u8 = undefined;
     try io.randomSecure(&seed);
@@ -339,5 +342,5 @@ fn report(comptime workload: []const u8, values: anytype) !void {
         }
     }
     try w.writeAll("}\n");
-    std.debug.print("{s}", .{w.buffered()});
+    try Io.File.stdout().writeStreamingAll(output_io, w.buffered());
 }

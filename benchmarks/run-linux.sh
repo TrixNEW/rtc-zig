@@ -25,7 +25,8 @@ export LD_LIBRARY_PATH="$native/lib"
 run() {
     for trial in $(seq "$trials"); do
         for bench in rtc-bench libdatachannel-bench pion-bench; do
-            line="$(timeout 300 "zig-out/bin/$bench" "$@" 2>/dev/null || echo '{"error":"failed"}')"
+            line="$(timeout 300 "zig-out/bin/$bench" "$@" 2>/dev/null || true)"
+            [ -n "$line" ] || line='{"error":"failed"}'
             echo "{\"trial\":$trial,\"args\":\"$*\",\"result\":$line}" | tee -a "$out"
         done
     done
