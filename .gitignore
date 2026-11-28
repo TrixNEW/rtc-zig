@@ -5,3 +5,6 @@ zig-pkg/
 *.log
 interop/pion/pion-peer*
 node_modules/
+.code-review-graph/
+.claude/
+.mcp.json
