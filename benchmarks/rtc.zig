@@ -6,6 +6,7 @@
 //!     bench [--chacha20] throughput <message size> <seconds> [reliable|unreliable]
 //!     bench [--chacha20] connect <connections> [shards]
 //!     bench [--chacha20] connect-serial <connections>
+//!     bench [--chacha20] soak <seconds> <connections>
 //!
 //! With `shards` (Linux), the answering side runs that many runtimes on one
 //! port, each on its own thread, and the offering side that many runtimes too.
@@ -105,6 +106,9 @@ pub fn main(init: std.process.Init) !void {
         }
     } else if (std.mem.eql(u8, workload, "connect-serial")) {
         try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "soak")) {
+        if (args.len < 4) return error.Usage;
+        try soak(gpa, io, &certificate, try std.fmt.parseInt(u64, args[2], 10), try std.fmt.parseInt(usize, args[3], 10));
     } else if (std.mem.eql(u8, workload, "churn")) {
         try churn(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else return error.Usage;
@@ -665,4 +669,216 @@ fn report(comptime workload: []const u8, values: anytype) !void {
     }
     try w.writeAll("}\n");
     try Io.File.stdout().writeStreamingAll(output_io, w.buffered());
+}
+
+/// The answering side of `soak`: echoes every message and destroys peers
+/// once they close. Peers are created on its thread through `Runtime.post`.
+const SoakServer = struct {
+    runtime: rtc.Runtime,
+    stop: std.atomic.Value(bool) = .init(false),
+    failures: std.atomic.Value(u64) = .init(0),
+
+    fn run(server: *SoakServer) void {
+        const rt = &server.runtime;
+        while (!server.stop.load(.acquire)) {
+            rt.poll(5 * ms) catch return;
+            while (rt.pollEvent()) |e| switch (e.event) {
+                .message => |m| {
+                    const p = rt.peer(e.peer) orelse continue;
+                    p.send(m.channel, m.data, m.binary) catch {};
+                },
+                .closed => |reason| {
+                    if (reason != .closed) _ = server.failures.fetchAdd(1, .monotonic);
+                    rt.destroyPeer(e.peer);
+                },
+                else => {},
+            };
+        }
+    }
+};
+
+/// Answers one offer on the server's thread.
+const Answer = struct {
+    task: rtc.Runtime.Task = .{ .run = run },
+    config: rtc.Peer.Config,
+    offer: []const u8,
+    buffer: [8192]u8 = undefined,
+    len: usize = 0,
+    failed: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn run(task: *rtc.Runtime.Task, rt: *rtc.Runtime) void {
+        const a: *Answer = @fieldParentPtr("task", task);
+        a.answer(rt) catch {
+            a.failed = true;
+        };
+        a.done.store(true, .release);
+    }
+
+    fn answer(a: *Answer, rt: *rtc.Runtime) !void {
+        const handle = try rt.createPeer(a.config, .{});
+        errdefer rt.destroyPeer(handle);
+        const p = rt.peer(handle).?;
+        try p.setRemoteDescription(rt.now(), .offer, a.offer);
+        var w: Io.Writer = .fixed(&a.buffer);
+        try p.createAnswer(rt.now(), &w);
+        a.len = w.buffered().len;
+    }
+};
+
+fn openSoak(client: *rtc.Runtime, server: *rtc.Runtime, config: rtc.Peer.Config, c: *SoakConnection) !void {
+    c.* = .{};
+    const handle = try client.createPeer(config, .{ .dedicated_socket = true });
+    errdefer client.destroyPeer(handle);
+    const p = client.peer(handle).?;
+    c.channels = .{
+        try p.createChannel(.{ .label = "ReliableDataChannel" }),
+        try p.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 }),
+    };
+    var offer: [8192]u8 = undefined;
+    var w: Io.Writer = .fixed(&offer);
+    try p.createOffer(client.now(), &w);
+    var answer: Answer = .{ .config = config, .offer = w.buffered() };
+    server.post(&answer.task);
+    // Only the server's thread works on this; polling here would drop events.
+    while (!answer.done.load(.acquire)) std.Thread.yield() catch {};
+    if (answer.failed) return error.AnswerFailed;
+    try p.setRemoteDescription(client.now(), .answer, answer.buffer[0..answer.len]);
+    c.handle = handle;
+}
+
+const SoakConnection = struct {
+    handle: ?rtc.Runtime.Handle = null,
+    channels: [2]rtc.Peer.Channel = undefined,
+    sent: u64 = 0,
+    expected: u64 = 0,
+    unreliable_sent: u64 = 0,
+};
+
+/// Sustained traffic over `count` connections for `seconds`, with one
+/// connection replaced every second. Reliable messages are checked for loss,
+/// order, and content; a JSON line is printed every minute.
+fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: u64, count: usize) !void {
+    const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
+    var client: rtc.Runtime = undefined;
+    try client.init(gpa, io, .{ .bind = loopback });
+    defer client.deinit();
+    var server: SoakServer = .{ .runtime = undefined };
+    try server.runtime.init(gpa, io, .{ .bind = loopback });
+    defer server.runtime.deinit();
+    const thread = try std.Thread.spawn(.{}, SoakServer.run, .{&server});
+    defer {
+        server.stop.store(true, .release);
+        thread.join();
+    }
+
+    const connections = try gpa.alloc(SoakConnection, count);
+    defer gpa.free(connections);
+    for (connections) |*c| c.* = .{};
+    const config: rtc.Peer.Config = .{ .certificate = certificate, .seed = undefined, .dtls_cipher_preference = cipher_preference };
+
+    var stats: struct {
+        reliable: u64 = 0,
+        unreliable: u64 = 0,
+        lost_or_reordered: u64 = 0,
+        corrupt: u64 = 0,
+        failures: u64 = 0,
+        replaced: u64 = 0,
+    } = .{};
+    var message: [1024]u8 = undefined;
+
+    var closing: std.ArrayList(rtc.Runtime.Handle) = .empty;
+    defer closing.deinit(gpa);
+    for (connections) |*c| try openSoak(&client, &server.runtime, config, c);
+    const start = client.now();
+    var next_report = start + 60 * s;
+    var next_churn = start + 1 * s;
+    var churn_index: usize = 0;
+    var next_send = start;
+    const cpu_start = process.cpuTime();
+    while (client.now() - start < seconds * s) {
+        const now = client.now();
+        if (now >= next_churn) {
+            next_churn = now + 1 * s;
+            const c = &connections[churn_index % count];
+            churn_index += 1;
+            if (c.handle) |h| {
+                // Closed gracefully, and destroyed once the remote has agreed.
+                client.peer(h).?.close(now);
+                try closing.append(gpa, h);
+                stats.replaced += 1;
+            }
+            try openSoak(&client, &server.runtime, config, c);
+        }
+
+        // Each connection sends about 50 reliable 1 KiB messages and 100
+        // small unreliable ones per second.
+        const send_now = now >= next_send;
+        if (send_now) next_send = now + 20 * ms;
+        for (connections) |*c| {
+            const h = c.handle orelse continue;
+            const p = client.peer(h) orelse continue;
+            if (!send_now or p.getState() != .connected) continue;
+            std.mem.writeInt(u64, message[0..8], c.sent, .little);
+            @memset(message[8..], @truncate(c.sent));
+            if (p.send(c.channels[0], &message, true)) {
+                c.sent += 1;
+            } else |_| {}
+            for (0..2) |_| {
+                p.send(c.channels[1], message[0..100], true) catch {};
+                c.unreliable_sent += 1;
+            }
+        }
+
+        try client.poll(1 * ms);
+        while (client.pollEvent()) |e| switch (e.event) {
+            .message => |m| {
+                const c = for (connections) |*c| {
+                    if (c.handle != null and c.handle.? == e.peer) break c;
+                } else continue;
+                if (m.data.len == 100) {
+                    stats.unreliable += 1;
+                    continue;
+                }
+                if (m.data.len != message.len) {
+                    stats.corrupt += 1;
+                    continue;
+                }
+                const seq = std.mem.readInt(u64, m.data[0..8], .little);
+                if (seq != c.expected) stats.lost_or_reordered += 1;
+                c.expected = seq + 1;
+                if (!std.mem.allEqual(u8, m.data[8..], @truncate(seq))) stats.corrupt += 1;
+                stats.reliable += 1;
+            },
+            .closed => |reason| {
+                if (reason != .closed) stats.failures += 1;
+                if (std.mem.indexOfScalar(rtc.Runtime.Handle, closing.items, e.peer)) |i| {
+                    _ = closing.swapRemove(i);
+                    client.destroyPeer(e.peer);
+                }
+            },
+            else => {},
+        };
+
+        if (client.now() >= next_report) {
+            next_report += 60 * s;
+            const elapsed = client.now() - start;
+            try report("soak", .{
+                .elapsed_s = elapsed / s,
+                .connections = count,
+                .replaced = stats.replaced,
+                .reliable_received = stats.reliable,
+                .unreliable_received = stats.unreliable,
+                .lost_or_reordered = stats.lost_or_reordered,
+                .corrupt = stats.corrupt,
+                .client_failures = stats.failures,
+                .closing = closing.items.len,
+                .server_failures = server.failures.load(.monotonic),
+                .rss_kib = process.residentBytes() / 1024,
+                .zig_live_kib = @divTrunc(counting.live.load(.monotonic), 1024),
+                .libc_live_kib = process.libcLiveBytes() / 1024,
+                .cpu_percent = @as(f64, @floatFromInt(process.cpuTime() - cpu_start)) / @as(f64, @floatFromInt(elapsed)) * 100.0,
+            });
+        }
+    }
 }
