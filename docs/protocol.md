@@ -64,9 +64,20 @@ and Bedrock's own configuration were not exercised.
 - Messages larger than one packet occupy the association until fully sent,
   since there is no I-DATA; RFC 8831 suggests keeping messages under 16 KiB
   for that reason.
-- ICE-lite agents never check, so for them an authenticated request is what
-  validates an address. Prefer full ICE when clients share a server socket.
+- ICE-lite agents never check, so an authenticated request is all that
+  validates an address, and on a shared socket the first one to arrive from an
+  address keeps the route. Do not combine ICE-lite with a shared socket when
+  clients are untrusted.
+- Mbed TLS allocates through libc, outside the allocator given to `Peer`.
+- Each runtime binds its own port; there is no `SO_REUSEPORT` sharding, so
+  one runtime per core means one port per core.
+- Connection setup costs about 2 ms of ECDHE and ECDSA per side on the
+  runtime's thread, which bounds the setup rate of a single runtime.
 - Host addresses must be configured or are taken from the bind address; the
   runtime does not enumerate interfaces.
 - Tested on Windows 11 and Linux (WSL2, Ubuntu 24.04) on x86_64; macOS is
   untested.
+- Verification so far: unit and simulation tests in Debug, ReleaseSafe, and
+  ReleaseFast, deterministic mutational fuzzing, allocation-failure tests, and
+  the interop runs above. Not yet done: sanitizers or race detection,
+  coverage-guided fuzzing, long soak runs, and any run of the CI workflow.

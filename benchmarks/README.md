@@ -34,6 +34,7 @@ in a `.env` file. Each row is one process run.
 | `connect 1` | One connection in a fresh process (cold), ten processes |
 | `connect-serial 50` | Fifty connections one after another in one process (warm), each timed alone |
 | `connect <n>` | `n` connections started together; time until every answerer has both channels open, RSS growth per peer after a 1 s settle |
+| `churn <cycles>` | Connect and destroy one pair repeatedly in one process, sampling RSS, live Zig allocator bytes, and live libc bytes |
 
 A connection counts as established when the answering side has opened both
 `ReliableDataChannel` and `UnreliableDataChannel` and the offering side sees
@@ -67,7 +68,9 @@ WSL2 (Linux 6.6.87.2), AMD Ryzen 5 5500, 12 threads; Zig 0.17.0, Go 1.27.4.
 Median of trials, with min-max in parentheses. Data-path rows come from
 `results/benchmark-host-20261127-201236.jsonl` (commit d74236a); connection rows from
 `results/benchmark-host-20261127-204736.jsonl` (commit 7fe63c1), after the connection
-setup fixes. Later commits do not touch the data path.
+setup fixes. Between the two commits the data path changed only in the Linux
+`sendmmsg` loop, which retries a datagram once on `EPERM` and does nothing
+otherwise.
 
 ```text
 rtt
@@ -154,3 +157,8 @@ connect-serial 50            pion                             3.2 (3.2-3.4)     
 Burst connection setup is bound by handshake crypto on one runtime thread per
 side (about 2 ms of ECDHE and ECDSA each); libdatachannel and Pion spread it
 over cores. Run one runtime per core to scale setup rate.
+
+Churn, rtc-zig only, `churn 3000` on the same host: RSS 2.8 MiB after the first
+375 cycles and 2.9 MiB after 3000; live libc memory (Mbed TLS) stays at 41 KiB;
+live Zig allocations go from 112 KiB to 172 KiB as the runtime's bounded
+transaction table (16 384 entries) fills.
