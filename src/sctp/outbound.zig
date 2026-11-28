@@ -73,6 +73,9 @@ pub const Sender = struct {
     advanced_ack: u32,
     outstanding: std.Deque(Outstanding) = .empty,
     flight_size: usize = 0,
+    /// Outstanding chunks marked for retransmission, so the common case of
+    /// none needs no scan of the queue.
+    retransmits: usize = 0,
 
     mtu: usize,
     cwnd: usize,
@@ -266,6 +269,12 @@ pub const Sender = struct {
         s.t3_at = if (s.outstanding.len > 0) now + s.rto else null;
     }
 
+    fn setState(s: *Sender, o: *Outstanding, state: @FieldType(Outstanding, "state")) void {
+        if (o.state == .retransmit) s.retransmits -= 1;
+        if (state == .retransmit) s.retransmits += 1;
+        o.state = state;
+    }
+
     /// Writes retransmissions, then new data, into `w` within the congestion
     /// and receive windows. Returns whether anything was written.
     pub fn write(s: *Sender, now: u64, w: *chunk.Writer) bool {
@@ -275,12 +284,12 @@ pub const Sender = struct {
         const ignore_cwnd = s.fast_retransmit_pending;
         s.fast_retransmit_pending = false;
         var i: usize = 0;
-        while (i < s.outstanding.len) : (i += 1) {
+        while (i < s.outstanding.len and s.retransmits > 0) : (i += 1) {
             const o = s.outstanding.atPtr(i);
             if (o.state != .retransmit) continue;
             if (!ignore_cwnd and s.flight_size + o.len > s.cwnd and s.flight_size > 0) return wrote;
             if (!s.writeChunk(w, o)) return wrote;
-            o.state = .in_flight;
+            s.setState(o, .in_flight);
             o.transmissions +|= 1;
             o.sent_at = now;
             o.misses = 0;
@@ -369,6 +378,7 @@ pub const Sender = struct {
         while (s.outstanding.front()) |o| {
             if (!atOrBefore(o.tsn, cum)) break;
             const front = s.outstanding.popFront().?;
+            if (front.state == .retransmit) s.retransmits -= 1;
             if (front.state == .in_flight or front.state == .retransmit) {
                 if (front.state == .in_flight) s.flight_size -= front.len;
                 acked_bytes += front.len;
@@ -404,11 +414,11 @@ pub const Sender = struct {
                     acked_bytes += o.len;
                     highest_newly_acked = o.tsn;
                     s.sampleRtt(now, o);
-                    o.state = .gap_acked;
+                    s.setState(o, .gap_acked);
                 }
             } else if (o.state == .gap_acked) {
                 // The receiver reneged; the chunk must be sent again.
-                o.state = .retransmit;
+                s.setState(o, .retransmit);
             }
         }
 
@@ -459,7 +469,7 @@ pub const Sender = struct {
 
     fn markForRetransmit(s: *Sender, o: *Outstanding) void {
         if (o.state == .in_flight) s.flight_size -= o.len;
-        o.state = .retransmit;
+        s.setState(o, .retransmit);
         const m = o.message;
         if (!s.partial_reliability or m.abandoned) return;
         if (m.options.max_retransmits) |limit| {
@@ -519,7 +529,7 @@ pub const Sender = struct {
             if (o.message != m or o.state == .abandoned) continue;
             if (o.state == .in_flight) s.flight_size -= o.len;
             s.held -= o.len;
-            o.state = .abandoned;
+            s.setState(o, .abandoned);
             // An abandoned chunk is never acked, so it can no longer time a round trip.
             if (s.rtt_tsn == o.tsn) s.rtt_tsn = null;
         }
@@ -614,11 +624,7 @@ pub const Sender = struct {
     }
 
     pub fn hasRetransmissions(s: *const Sender) bool {
-        var i: usize = 0;
-        while (i < s.outstanding.len) : (i += 1) {
-            if (s.outstanding.atPtr(i).state == .retransmit) return true;
-        }
-        return false;
+        return s.retransmits > 0;
     }
 
     pub fn wantsToSend(s: *const Sender) bool {

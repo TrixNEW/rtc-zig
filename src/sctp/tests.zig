@@ -128,6 +128,8 @@ const Sim = struct {
         sim.b.association.handleTimeout(sim.now);
         try sim.a.drain();
         try sim.b.drain();
+        try expectConsistent(&sim.a.association);
+        try expectConsistent(&sim.b.association);
         return true;
     }
 
@@ -150,6 +152,21 @@ const Sim = struct {
         }.f);
     }
 };
+
+/// The sender's running counts match what its queue holds.
+fn expectConsistent(a: *Association) !void {
+    const sender = if (a.sender) |*sender| sender else return;
+    var retransmits: usize = 0;
+    var flight: usize = 0;
+    var i: usize = 0;
+    while (i < sender.outstanding.len) : (i += 1) {
+        const o = sender.outstanding.atPtr(i);
+        if (o.state == .retransmit) retransmits += 1;
+        if (o.state == .in_flight) flight += o.len;
+    }
+    try testing.expectEqual(retransmits, sender.retransmits);
+    try testing.expectEqual(flight, sender.flight_size);
+}
 
 fn payload(buffer: []u8, index: u32, len: usize) []u8 {
     var prng = std.Random.DefaultPrng.init(index);
