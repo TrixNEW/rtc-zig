@@ -26,6 +26,7 @@ var cipher_preference: rtc.dtls.CipherPreference = .aes_gcm;
 const Counting = struct {
     child: std.mem.Allocator,
     count: std.atomic.Value(u64) = .init(0),
+    live: std.atomic.Value(i64) = .init(0),
 
     fn allocator(c: *Counting) std.mem.Allocator {
         return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
@@ -34,22 +35,29 @@ const Counting = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const c: *Counting = @ptrCast(@alignCast(ctx));
         _ = c.count.fetchAdd(1, .monotonic);
-        return c.child.rawAlloc(len, alignment, ret);
+        const result = c.child.rawAlloc(len, alignment, ret);
+        if (result != null) _ = c.live.fetchAdd(@intCast(len), .monotonic);
+        return result;
     }
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
         const c: *Counting = @ptrCast(@alignCast(ctx));
-        return c.child.rawResize(memory, alignment, len, ret);
+        const ok = c.child.rawResize(memory, alignment, len, ret);
+        if (ok) _ = c.live.fetchAdd(@as(i64, @intCast(len)) - @as(i64, @intCast(memory.len)), .monotonic);
+        return ok;
     }
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
         const c: *Counting = @ptrCast(@alignCast(ctx));
         _ = c.count.fetchAdd(1, .monotonic);
-        return c.child.rawRemap(memory, alignment, len, ret);
+        const result = c.child.rawRemap(memory, alignment, len, ret);
+        if (result != null) _ = c.live.fetchAdd(@as(i64, @intCast(len)) - @as(i64, @intCast(memory.len)), .monotonic);
+        return result;
     }
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const c: *Counting = @ptrCast(@alignCast(ctx));
+        _ = c.live.fetchSub(@intCast(memory.len), .monotonic);
         c.child.rawFree(memory, alignment, ret);
     }
 };
@@ -85,6 +93,8 @@ pub fn main(init: std.process.Init) !void {
         try connect(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else if (std.mem.eql(u8, workload, "connect-serial")) {
         try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "churn")) {
+        try churn(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else return error.Usage;
 }
 
@@ -431,6 +441,49 @@ fn connectSerial(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, 
         .p50_ms = percentile(latency, 50) / 1000.0,
         .p99_ms = percentile(latency, 99) / 1000.0,
         .max_ms = percentile(latency, 100) / 1000.0,
+    });
+}
+
+/// Connects, exchanges a message, and destroys a pair `cycles` times in one
+/// process, sampling RSS so that growth from churn shows up.
+fn churn(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cycles: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+
+    var samples: [8]u64 = @splat(0);
+    var live: [8]i64 = @splat(0);
+    var libc: [8]u64 = @splat(0);
+    for (0..cycles) |i| {
+        const one = try establish(gpa, &a, &b, certificate, 1);
+        gpa.free(one);
+        a.runtime.destroyPeer(a.peers.pop().?);
+        b.runtime.destroyPeer(b.peers.pop().?);
+        _ = a.channels.pop();
+        const slot = (i + 1) * samples.len / cycles;
+        if (slot > 0 and samples[slot - 1] == 0) {
+            samples[slot - 1] = process.residentBytes();
+            live[slot - 1] = counting.live.load(.monotonic);
+            libc[slot - 1] = process.libcLiveBytes();
+        }
+    }
+    try report("churn", .{
+        .cycles = cycles,
+        .rss_kib_1 = samples[0] / 1024,
+        .rss_kib_2 = samples[1] / 1024,
+        .rss_kib_3 = samples[2] / 1024,
+        .rss_kib_4 = samples[3] / 1024,
+        .rss_kib_5 = samples[4] / 1024,
+        .rss_kib_6 = samples[5] / 1024,
+        .rss_kib_7 = samples[6] / 1024,
+        .rss_kib_8 = samples[7] / 1024,
+        .zig_live_kib_1 = @divTrunc(live[0], 1024),
+        .zig_live_kib_4 = @divTrunc(live[3], 1024),
+        .zig_live_kib_8 = @divTrunc(live[7], 1024),
+        .libc_live_kib_1 = libc[0] / 1024,
+        .libc_live_kib_4 = libc[3] / 1024,
+        .libc_live_kib_8 = libc[7] / 1024,
     });
 }
 

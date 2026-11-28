@@ -19,6 +19,28 @@ pub fn cpuTime() u64 {
     return total_us * std.time.ns_per_us;
 }
 
+const Mallinfo2 = extern struct {
+    arena: usize,
+    ordblks: usize,
+    smblks: usize,
+    hblks: usize,
+    hblkhd: usize,
+    usmblks: usize,
+    fsmblks: usize,
+    uordblks: usize,
+    fordblks: usize,
+    keepcost: usize,
+};
+
+extern "c" fn mallinfo2() Mallinfo2;
+
+/// Bytes in use from libc malloc (glibc only), which Mbed TLS allocates from.
+pub fn libcLiveBytes() u64 {
+    if (builtin.os.tag != .linux or builtin.abi.isMusl()) return 0;
+    const info = mallinfo2();
+    return info.uordblks + info.hblkhd;
+}
+
 /// Current resident set size in bytes, or 0 when unavailable.
 pub fn residentBytes() u64 {
     if (builtin.os.tag == .windows) {
