@@ -9,7 +9,8 @@
 //!   releases everything it owns, immediately and without notifying the remote
 //!   (use `close` first for that).
 //! - Data passed to `send` is copied. Message data in an event is borrowed
-//!   until the next `pollEvent`. A transmit's data lives in the caller's buffer.
+//!   until the next `pollEvent`, `handleReceive`, or `handleTimeout`. A
+//!   transmit's data lives in the caller's buffer.
 //! - A peer is not thread-safe; call it from one thread at a time. It never
 //!   calls back into the caller, except through `notify`, which only flags
 //!   that there is work and must not call into the peer.
@@ -61,8 +62,10 @@ pub const Config = struct {
     ice: ice.Config = .{},
     sctp: Association.Config = .{},
     /// Largest UDP payload this peer sends, including any TURN framing.
+    /// Clamped to [`min_mtu`, `net.max_datagram` - 4].
     mtu: u16 = 1200,
-    /// Advertised in `a=max-message-size`.
+    /// Advertised in `a=max-message-size`. Capped at `sctp.receive_buffer`,
+    /// since a larger message could never be reassembled.
     max_message_size: u32 = 256 * 1024,
     max_channels: u16 = 64,
     /// ICE, DTLS, and SCTP must all be up within this long of the remote
@@ -74,6 +77,8 @@ pub const Config = struct {
     answer_role: dtls.Role = .client,
     dtls_cipher_preference: dtls.CipherPreference = .aes_gcm,
 };
+
+pub const min_mtu = 576;
 
 pub const Channel = packed struct(u32) {
     index: u16,
@@ -190,6 +195,9 @@ events: std.ArrayList(Event) = .empty,
 event_head: usize = 0,
 
 early: ?*Early = null,
+/// A `closed` event that could not be queued for lack of memory, reported
+/// by `pollEvent` once the queue is empty.
+lost_close: ?CloseReason = null,
 connect_deadline: ?u64 = null,
 close_deadline: ?u64 = null,
 plain: [net.max_datagram]u8 = undefined,
@@ -207,10 +215,13 @@ bytes_sent: u64 = 0,
 bytes_received: u64 = 0,
 
 pub fn create(allocator: Allocator, config: Config) Allocator.Error!*Peer {
+    var checked = config;
+    checked.mtu = std.math.clamp(config.mtu, min_mtu, net.max_datagram - 4);
+    checked.max_message_size = @min(config.max_message_size, config.sctp.receive_buffer);
     const p = try allocator.create(Peer);
     p.* = .{
         .allocator = allocator,
-        .config = config,
+        .config = checked,
         .csprng = .init(config.seed),
         .agent = undefined,
         .session_id = 0,
@@ -241,7 +252,10 @@ fn random(p: *Peer) std.Random {
 
 fn emit(p: *Peer, event: Event) void {
     // Events are drained by the caller after each call, so this stays small.
-    p.events.append(p.allocator, event) catch {};
+    p.events.append(p.allocator, event) catch switch (event) {
+        .closed => |reason| p.lost_close = reason,
+        else => {},
+    };
     p.markDirty();
 }
 
@@ -412,9 +426,12 @@ pub fn endOfRemoteCandidates(p: *Peer) void {
     p.agent.endOfRemoteCandidates();
 }
 
-/// Starts an ICE restart; follow with `createOffer`.
-pub fn restartIce(p: *Peer) void {
+/// Starts an ICE restart; follow with `createOffer`. Only the offerer can
+/// restart, since only it can send a new offer.
+pub fn restartIce(p: *Peer) error{InvalidState}!void {
+    if (p.local_kind != .offer or p.state == .closed or p.state == .failed) return error.InvalidState;
     p.agent.restart();
+    p.markDirty();
 }
 
 pub fn remoteMaxMessageSize(p: *const Peer) ?u64 {
@@ -441,6 +458,8 @@ pub fn handleReceive(p: *Peer, now: u64, socket: net.Socket, from: IpAddress, da
 
 /// Demultiplexes by first byte (RFC 7983).
 fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: IpAddress, data: []const u8) void {
+    // TURN framing can wrap an empty payload.
+    if (data.len == 0) return;
     switch (data[0]) {
         0...3 => {
             const m = stun.parse(data) catch return;
@@ -590,9 +609,17 @@ pub fn pollEvent(p: *Peer) ?Event {
         }
         p.events.clearRetainingCapacity();
         p.event_head = 0;
+        if (p.lost_close) |reason| {
+            p.lost_close = null;
+            return .{ .closed = reason };
+        }
         if (!p.has_association) return null;
 
-        const event = p.association.pollEvent() orelse return null;
+        const event = p.association.pollEvent() orelse {
+            // Draining messages can reopen the receive window, which the remote should hear about.
+            if (p.association.wantsToSend()) p.markDirty();
+            return null;
+        };
         switch (event) {
             .established => {
                 p.state = .connected;
@@ -636,7 +663,8 @@ pub fn createChannel(p: *Peer, options: channel.Options) error{ InvalidState, To
     }
 
     const index = p.freeSlotIndex() orelse return error.TooManyChannels;
-    try p.streams.ensureUnusedCapacity(p.allocator, 1);
+    // `assignStreams` may later map every channel at once.
+    try p.streams.ensureTotalCapacity(p.allocator, p.channels.items.len + 1);
     const label = try p.allocator.dupe(u8, options.label);
     errdefer p.allocator.free(label);
     const protocol = try p.allocator.dupe(u8, options.protocol);
@@ -767,7 +795,7 @@ fn handleDcep(p: *Peer, stream: u16, data: []const u8) void {
         p.association.resetStream(stream) catch {};
         return;
     };
-    p.streams.ensureUnusedCapacity(p.allocator, 1) catch return;
+    p.streams.ensureTotalCapacity(p.allocator, p.channels.items.len + 1) catch return;
     const label = p.allocator.dupe(u8, open.label) catch return;
     const protocol = p.allocator.dupe(u8, open.protocol) catch {
         p.allocator.free(label);
@@ -949,9 +977,14 @@ fn shutdownTransport(p: *Peer) void {
     if (p.has_session) {
         p.session.close();
         if (p.agent.selectedPath()) |path| {
+            const headroom = if (path.relay) |relay| relay.headroom(path.remote) else 0;
             var record: [net.max_datagram]u8 = undefined;
+            var buffer: [net.max_datagram]u8 = undefined;
             while (p.session.queue.pop(&record)) |queued| {
-                p.outbox.push(p.allocator, path.socket, path.remote, queued.data) catch break;
+                if (headroom + queued.data.len + 4 > buffer.len) continue;
+                @memcpy(buffer[headroom..][0..queued.data.len], queued.data);
+                const t = frame(path, &buffer, queued.data.len);
+                p.outbox.push(p.allocator, t.socket, t.to, t.data) catch break;
             }
         }
     }
@@ -966,10 +999,11 @@ fn shutdownTransport(p: *Peer) void {
 fn pollTransmitForClose(p: *Peer, buffer: []u8) bool {
     if (!p.has_session or p.session.state != .connected) return false;
     const path = p.agent.selectedPath() orelse return false;
-    if (path.relay != null) return false;
+    const headroom = if (path.relay) |relay| relay.headroom(path.remote) else 0;
     const packet = p.association.pollPacket(p.association.now, &p.plain) orelse return false;
-    const len = p.session.write(packet, buffer) catch return false;
-    p.outbox.push(p.allocator, path.socket, path.remote, buffer[0..len]) catch return false;
+    const len = p.session.write(packet, buffer[headroom .. buffer.len - 4]) catch return false;
+    const t = frame(path, buffer, len);
+    p.outbox.push(p.allocator, t.socket, t.to, t.data) catch return false;
     return true;
 }
 

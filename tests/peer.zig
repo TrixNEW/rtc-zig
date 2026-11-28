@@ -436,7 +436,7 @@ test "ICE restart keeps the connection and consent alive" {
     const old_ufrag_a = n.a.peer.agent.localUfrag()[0..8].*;
     const old_ufrag_b = n.b.peer.agent.localUfrag()[0..8].*;
 
-    n.a.peer.restartIce();
+    try n.a.peer.restartIce();
     try n.negotiate();
     try testing.expect(!std.mem.eql(u8, &old_ufrag_a, n.a.peer.agent.localUfrag()));
     try testing.expect(!std.mem.eql(u8, &old_ufrag_b, n.b.peer.agent.localUfrag()));
@@ -448,4 +448,56 @@ test "ICE restart keeps the connection and consent alive" {
     try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
     try testing.expectEqual(rtc.Peer.State.connected, n.b.peer.getState());
     try deliversBothWays(&n, channels[0], "long after restart");
+}
+
+test "an ICE restart survives signaling slower than the consent timeout" {
+    var n: Network = undefined;
+    try n.init(11, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+
+    try n.a.peer.restartIce();
+    // The new offer takes longer to arrive than consent would survive on its own.
+    const until = n.now + 40 * std.time.ns_per_s;
+    while (n.now < until) _ = try n.step();
+    try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
+    try testing.expectEqual(rtc.Peer.State.connected, n.b.peer.getState());
+    try n.negotiate();
+    try deliversBothWays(&n, channels[0], "after a slow restart");
+}
+
+test "only the offerer can restart ICE" {
+    var n: Network = undefined;
+    try n.init(12, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    _ = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try testing.expectError(error.InvalidState, n.b.peer.restartIce());
+}
+
+test "an MTU past the datagram limit is clamped" {
+    var n: Network = undefined;
+    try n.init(13, .{ .certificate = undefined, .seed = undefined, .mtu = 1600 });
+    defer n.deinit();
+    try testing.expectEqual(@as(u16, rtc.max_datagram - 4), n.a.peer.config.mtu);
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
+    var big: [20_000]u8 = undefined;
+    @memset(&big, 'b');
+    try deliversBothWays(&n, channels[0], &big);
+}
+
+test "many channels created before negotiation all get streams" {
+    var n: Network = undefined;
+    try n.init(14, .{ .certificate = undefined, .seed = undefined, .max_channels = 300 });
+    defer n.deinit();
+    for (0..200) |i| {
+        var label: [16]u8 = undefined;
+        _ = try n.a.peer.createChannel(.{ .label = try std.fmt.bufPrint(&label, "c{d}", .{i}) });
+    }
+    try n.negotiate();
+    try n.runUntil(10_000, bothConnected);
 }
