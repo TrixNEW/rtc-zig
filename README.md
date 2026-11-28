@@ -45,7 +45,25 @@ threading, backpressure, and failure semantics.
 
 ## Performance
 
-BENCHMARK_TABLE
+Each implementation talking to itself over loopback with full DTLS and SCTP.
+Linux (WSL2), Ryzen 5 5500, medians of 3 runs. libdatachannel is v0.24.5
+unpatched on Mbed TLS 3.6.7, Pion is webrtc v4.2.26.
+
+| Workload | rtc-zig | libdatachannel | Pion |
+| --- | ---: | ---: | ---: |
+| Round trip, 64 B, p50 / p99 (µs) | 97 / 142 | 328 / 413 | 155 / 318 |
+| Reliable 64 B messages (per s) | 585 k | 33 k | 346 k |
+| Reliable 1 KiB (MiB/s) | 104 | 23 | 48 |
+| Reliable 64 KiB (MiB/s) | 106 | 33 | 54 |
+| CPU per 1 KiB message (µs) | 14 | 127 | 87 |
+| One connection, fresh process (ms) | 4.6 | 9.6 | 4.5 |
+| 500 concurrent connections (ms) | 2160 | 1249 | 400 |
+| Memory per peer at 500 connections (KiB) | 39 | 215 | 241 |
+
+rtc-zig and Pion negotiate AES-128-GCM; unpatched libdatachannel picks
+ChaCha20-Poly1305; rtc-zig forced to ChaCha20 gives the same picture. Concurrent
+setup runs on one thread per runtime, so it scales with runtimes, not cores. Methodology, all
+workloads, and raw results are in [benchmarks](benchmarks/README.md).
 
 ## Status
 
