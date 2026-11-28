@@ -785,7 +785,6 @@ pub fn abort(a: *Association) void {
     a.fail(.aborted);
 }
 
-/// Tells the peer with ABORT, then closes for `reason`.
 fn fail(a: *Association, reason: CloseReason) void {
     if (a.state == .closed) return;
     if (a.peer_tag != 0) {

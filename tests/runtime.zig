@@ -116,7 +116,6 @@ const Trio = struct {
         return .{ &t.server, &t.v, &t.m };
     }
 
-    /// The server slot that datagrams from `address` are routed to.
     fn routeOf(t: *Trio, address: rtc.IpAddress) ?u32 {
         var it = t.server.routes.iterator();
         while (it.next()) |entry| {

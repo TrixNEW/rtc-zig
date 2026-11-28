@@ -204,7 +204,6 @@ pub const Session = struct {
         s.queue.deinit(s.allocator);
     }
 
-    /// The only identities accepted from the peer, taken from its SDP.
     /// Call before the handshake starts.
     pub fn preferCiphers(s: *Session, preference: CipherPreference) void {
         c.mbedtls_ssl_conf_ciphersuites(&s.config, switch (preference) {
@@ -218,6 +217,7 @@ pub const Session = struct {
         return std.mem.span(c.mbedtls_ssl_get_ciphersuite(&s.ssl) orelse return "");
     }
 
+    /// The only identities accepted from the peer, taken from its SDP.
     pub fn expectFingerprints(s: *Session, fingerprints: []const sdp.Fingerprint) void {
         s.expected_count = @intCast(@min(fingerprints.len, s.expected.len));
         @memcpy(s.expected[0..s.expected_count], fingerprints[0..s.expected_count]);

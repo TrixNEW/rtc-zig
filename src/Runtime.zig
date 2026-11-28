@@ -133,7 +133,6 @@ pub const Task = struct {
 };
 
 pub const PeerOptions = struct {
-    /// Gives the peer its own socket instead of the shared one.
     dedicated_socket: bool = false,
 };
 
@@ -324,8 +323,7 @@ fn fromWire(rt: *const Runtime, address: IpAddress) IpAddress {
     return address;
 }
 
-/// Creates a peer bound to the shared socket. `config.seed` is replaced
-/// with fresh secure randomness.
+/// Replaces `config.seed` with fresh secure randomness.
 pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Handle {
     if (rt.live >= rt.config.max_peers) return error.TooManyPeers;
     // A lite agent never checks a path itself, so on a shared socket a remote

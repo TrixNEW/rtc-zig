@@ -279,7 +279,6 @@ pub fn iceState(p: *const Peer) ice.State {
     return p.agent.state;
 }
 
-/// Advertises a local address reachable through `socket` as a host candidate.
 pub fn addHostCandidate(p: *Peer, socket: net.Socket, address: IpAddress) Allocator.Error!void {
     try p.agent.addHost(socket, address);
 }
@@ -479,11 +478,9 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
     }
 }
 
-/// Moves the connection forward after any input.
-/// Keeps the first DTLS datagram that arrives from a known pair before our own
-/// check to it has been answered, which happens whenever the remote's check
-/// finishes first. Nothing is sent back until the path is verified; holding it
-/// only saves the remote a handshake retransmission.
+/// Holds the first DTLS datagram from a known pair that arrives before the
+/// local check to it succeeds. Nothing is sent until the path is verified;
+/// holding it only saves the remote a handshake retransmission.
 fn holdEarly(p: *Peer, socket: net.Socket, relay: ?*turn.Client, from: IpAddress, data: []const u8) void {
     if (p.early != null or !p.agent.hasPair(socket, relay, from)) return;
     const early = p.allocator.create(Early) catch return;

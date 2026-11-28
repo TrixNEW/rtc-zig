@@ -113,7 +113,6 @@ const Base = struct {
     socket: net.Socket,
     ip6: bool,
     local_preference: u16,
-    /// Set for relayed bases.
     relay: ?*turn.Client = null,
     address: IpAddress,
 };
