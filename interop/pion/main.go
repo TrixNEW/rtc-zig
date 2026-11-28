@@ -18,9 +18,11 @@ import (
 
 func main() {
 	role := flag.String("role", "answer", "offer or answer")
+	zeroChecksum := flag.Bool("zero-checksum", false, "negotiate RFC 9653 zero checksums")
 	flag.Parse()
 
 	var settings webrtc.SettingEngine
+	settings.EnableSCTPZeroChecksum(*zeroChecksum)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })

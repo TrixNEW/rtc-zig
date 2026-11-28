@@ -33,6 +33,7 @@ pub const Parameter = enum(u16) {
     outgoing_reset = 13,
     incoming_reset = 14,
     reconfig_response = 16,
+    zero_checksum_acceptable = 0x8001,
     supported_extensions = 0x8008,
     forward_tsn_supported = 0xC000,
     _,
@@ -67,6 +68,10 @@ pub fn atOrBefore(a: anytype, b: @TypeOf(a)) bool {
     return a == b or before(a, b);
 }
 
+/// Error detection method of SCTP over DTLS, whose record MACs make the
+/// CRC32c redundant (RFC 9653 section 5).
+pub const dtls_error_detection: u32 = 1;
+
 pub fn checksum(packet: []const u8) u32 {
     var crc = Crc32c.init();
     crc.update(packet[0..8]);
@@ -83,11 +88,12 @@ pub const Header = struct {
 
 pub const ParseError = error{InvalidPacket};
 
-/// Validates the common header and checksum, returning the header and the chunk area.
-pub fn parsePacket(packet: []const u8) ParseError!struct { Header, []const u8 } {
+/// Validates the common header and checksum, returning the header and the
+/// chunk area. With `accept_zero`, a zero checksum is not verified (RFC 9653).
+pub fn parsePacket(packet: []const u8, accept_zero: bool) ParseError!struct { Header, []const u8 } {
     if (packet.len < common_header_len + 4) return error.InvalidPacket;
     const sum = std.mem.readInt(u32, packet[8..12], .little);
-    if (sum != checksum(packet)) return error.InvalidPacket;
+    if (!(accept_zero and sum == 0) and sum != checksum(packet)) return error.InvalidPacket;
     return .{ .{
         .source_port = std.mem.readInt(u16, packet[0..2], .big),
         .destination_port = std.mem.readInt(u16, packet[2..4], .big),
@@ -161,6 +167,7 @@ pub const Init = struct {
     initial_tsn: u32,
     forward_tsn: bool = false,
     reconfig: bool = false,
+    zero_checksum: bool = false,
     cookie: ?[]const u8 = null,
 
     pub fn parse(chunk: Chunk) ParseError!Init {
@@ -181,6 +188,8 @@ pub const Init = struct {
             switch (kind) {
                 .state_cookie => init.cookie = value,
                 .forward_tsn_supported => init.forward_tsn = true,
+                .zero_checksum_acceptable => init.zero_checksum = value.len == 4 and
+                    std.mem.readInt(u32, value[0..4], .big) == dtls_error_detection,
                 .supported_extensions => for (value) |t| switch (@as(Type, @fromBackingInt(@intCast(t)))) {
                     .forward_tsn => init.forward_tsn = true,
                     .reconfig => init.reconfig = true,
@@ -284,6 +293,13 @@ pub const Writer = struct {
         std.mem.writeInt(u32, packet[8..12], checksum(packet), .little);
         return packet;
     }
+
+    /// Finishes with a zero checksum, for a peer that accepts one (RFC 9653).
+    pub fn finishUnchecked(w: *Writer) []u8 {
+        const packet = w.buffer[0..w.len];
+        @memset(packet[8..12], 0);
+        return packet;
+    }
 };
 
 pub fn writeParameter(out: []u8, kind: Parameter, value: []const u8) usize {
@@ -313,7 +329,7 @@ test "packet round trip with checksum" {
     @memcpy(value, "hello");
     const packet = w.finish();
 
-    const header, const chunks = try parsePacket(packet);
+    const header, const chunks = try parsePacket(packet, false);
     try std.testing.expectEqual(@as(u32, 0x01020304), header.verification_tag);
     var it: Iterator = .{ .bytes = chunks };
     const c = (try it.next()).?;
@@ -323,11 +339,20 @@ test "packet round trip with checksum" {
 
     var corrupt = buffer;
     corrupt[14] ^= 0x40;
-    try std.testing.expectError(error.InvalidPacket, parsePacket(corrupt[0..packet.len]));
+    try std.testing.expectError(error.InvalidPacket, parsePacket(corrupt[0..packet.len], false));
 }
 
 test "known CRC32C value" {
     var crc = Crc32c.init();
     crc.update("123456789");
     try std.testing.expectEqual(@as(u32, 0xE3069283), crc.final());
+}
+
+test "a zero checksum passes only where it was announced" {
+    var buffer: [64]u8 = undefined;
+    var w: Writer = .init(&buffer, .{ .source_port = 5000, .destination_port = 5000, .verification_tag = 7 });
+    @memcpy(w.chunk(.cookie_ack, 0, 0).?, "");
+    const packet = w.finishUnchecked();
+    try std.testing.expectError(error.InvalidPacket, parsePacket(packet, false));
+    _ = try parsePacket(packet, true);
 }

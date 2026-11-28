@@ -543,3 +543,23 @@ test "DATA on an unnegotiated stream is acknowledged" {
     try testing.expectEqual(before_cum +% 1, b.association.receiver.?.cumulative_tsn);
     try testing.expectEqual(@as(usize, 0), b.received.items.len);
 }
+
+test "zero checksums are sent only to a peer that announced them" {
+    for ([_]bool{ true, false }) |b_accepts| {
+        var sim: Sim = undefined;
+        sim.init(3, .{}, .{});
+        defer sim.deinit();
+        sim.b.association.config.zero_checksum = b_accepts;
+        try sim.connect();
+        try testing.expectEqual(b_accepts, sim.a.association.zero_checksum);
+
+        try sim.a.association.send(1, 53, "data", .{});
+        var buffer: [mtu]u8 = undefined;
+        const packet = sim.a.association.pollPacket(sim.now, &buffer).?;
+        const unchecked = std.mem.readInt(u32, packet[8..12], .little) == 0;
+        try testing.expectEqual(b_accepts, unchecked);
+        try sim.b.association.handlePacket(sim.now, packet);
+        try sim.b.drain();
+        try testing.expectEqual(@as(usize, 1), sim.b.received.items.len);
+    }
+}

@@ -34,6 +34,9 @@ pub const Config = struct {
     max_init_retransmits: u8 = 8,
     max_retransmits: u8 = 10,
     heartbeat_interval_ms: u32 = 30_000,
+    /// Announce that packets may skip the CRC32c (RFC 9653), which DTLS
+    /// makes redundant. Peers that do not know it ignore it.
+    zero_checksum: bool = true,
 };
 
 pub const State = enum {
@@ -75,6 +78,7 @@ const Cookie = extern struct {
     peer_tie: u32 align(1),
     forward_tsn: u8,
     reconfig: u8,
+    zero_checksum: u8,
     mac: [16]u8,
 
     const magic_value = 0x52544353;
@@ -106,6 +110,8 @@ outbound_streams: u16 = 0,
 inbound_streams: u16 = 0,
 forward_tsn: bool = false,
 reconfig: bool = false,
+/// The peer accepts zero checksums.
+zero_checksum: bool = false,
 
 sender: ?outbound.Sender = null,
 receiver: ?inbound.Receiver = null,
@@ -245,7 +251,7 @@ fn header(a: *const Association, tag: u32) chunk.Header {
 
 pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Error!void {
     a.now = now;
-    const head, const chunks = chunk.parsePacket(packet) catch return;
+    const head, const chunks = chunk.parsePacket(packet, a.config.zero_checksum) catch return;
     if (head.destination_port != a.config.port or head.source_port != a.config.remote_port) return;
 
     var it: chunk.Iterator = .{ .bytes = chunks };
@@ -383,6 +389,7 @@ fn sendInitAck(a: *Association, peer: chunk.Init, tag: u32, tsn: u32, local_tie:
         .peer_tie = peer_tie,
         .forward_tsn = @intFromBool(peer.forward_tsn),
         .reconfig = @intFromBool(peer.reconfig),
+        .zero_checksum = @intFromBool(peer.zero_checksum),
         .mac = undefined,
     };
     cookie.mac = a.cookieMac(&cookie);
@@ -402,6 +409,7 @@ fn cookieMac(a: *const Association, cookie: *const Cookie) [16]u8 {
 fn writeInit(w: *chunk.Writer, kind: chunk.Type, config: Config, tag: u32, tsn: u32, cookie: ?[]const u8) Allocator.Error!void {
     const extensions = [_]u8{ @backingInt(chunk.Type.forward_tsn), @backingInt(chunk.Type.reconfig) };
     const params_len = chunk.parameterLength(extensions.len) + chunk.parameterLength(0) +
+        (if (config.zero_checksum) chunk.parameterLength(4) else 0) +
         if (cookie) |k| chunk.parameterLength(k.len) else 0;
     const value = w.chunk(kind, 0, 16 + params_len).?;
     std.mem.writeInt(u32, value[0..4], tag, .big);
@@ -412,6 +420,11 @@ fn writeInit(w: *chunk.Writer, kind: chunk.Type, config: Config, tag: u32, tsn: 
     var at: usize = 16;
     at += chunk.writeParameter(value[at..], .supported_extensions, &extensions);
     at += chunk.writeParameter(value[at..], .forward_tsn_supported, &.{});
+    if (config.zero_checksum) {
+        var method: [4]u8 = undefined;
+        std.mem.writeInt(u32, &method, chunk.dtls_error_detection, .big);
+        at += chunk.writeParameter(value[at..], .zero_checksum_acceptable, &method);
+    }
     if (cookie) |k| at += chunk.writeParameter(value[at..], .state_cookie, k);
 }
 
@@ -436,6 +449,7 @@ fn handleInitAck(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocator.
     a.control_at = a.now;
     a.controlTimeout();
     try a.establishParameters(peer.initial_tsn, peer.a_rwnd, peer.outbound_streams, peer.inbound_streams, peer.forward_tsn, peer.reconfig);
+    a.zero_checksum = peer.zero_checksum;
 }
 
 /// Returns false when the rest of the packet must be dropped.
@@ -467,6 +481,7 @@ fn handleCookieEcho(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocat
     }
 
     try a.establishParameters(cookie.peer_tsn, cookie.peer_rwnd, cookie.peer_outbound, cookie.peer_inbound, cookie.forward_tsn != 0, cookie.reconfig != 0);
+    a.zero_checksum = cookie.zero_checksum != 0;
     a.cookie_ack_due = true;
     a.establish();
     return true;
@@ -960,6 +975,8 @@ pub fn pollPacket(a: *Association, now: u64, buffer: []u8) ?[]u8 {
         _ = sender.write(now, &w);
     }
     if (w.isEmpty()) return null;
+    // Packets that set up or tear down state above keep their CRC32c.
+    if (a.zero_checksum and a.config.zero_checksum) return w.finishUnchecked();
     return w.finish();
 }
 
