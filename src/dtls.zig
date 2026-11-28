@@ -530,3 +530,29 @@ test "certificate round trips through DER" {
     defer loaded.deinit();
     try testing.expect(loaded.fingerprint.eql(&original.fingerprint));
 }
+
+test "handshakes complete on every ECDHE group" {
+    var prng = std.Random.DefaultPrng.init(11);
+    var a: Certificate = undefined;
+    try a.generate(prng.random());
+    defer a.deinit();
+
+    for ([_]u16{ c.MBEDTLS_SSL_IANA_TLS_GROUP_X25519, c.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, c.MBEDTLS_SSL_IANA_TLS_GROUP_SECP384R1 }) |group| {
+        // The server can only pick `group` for ECDHE. The client also lists
+        // P-256, which TLS 1.2 requires for the P-256 certificate itself.
+        const server_groups = [_]u16{ group, c.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
+        const client_groups = [_]u16{ group, c.MBEDTLS_SSL_IANA_TLS_GROUP_SECP256R1, c.MBEDTLS_SSL_IANA_TLS_GROUP_NONE };
+        var pair: Pair = undefined;
+        try pair.client.init(testing.allocator, &a, .client, prng.random(), 1200);
+        defer pair.client.deinit();
+        try pair.server.init(testing.allocator, &a, .server, prng.random(), 1200);
+        defer pair.server.deinit();
+        c.mbedtls_ssl_conf_groups(&pair.client.config, &client_groups);
+        c.mbedtls_ssl_conf_groups(&pair.server.config, &server_groups);
+        pair.client.expectFingerprints(&.{a.fingerprint});
+        pair.server.expectFingerprints(&.{a.fingerprint});
+        _ = try handshake(&pair, null);
+        try testing.expectEqual(State.connected, pair.client.state);
+        try testing.expectEqual(State.connected, pair.server.state);
+    }
+}
