@@ -22,9 +22,12 @@ gcc -O2 -Wall -o zig-out/bin/libdatachannel-bench benchmarks/libdatachannel/benc
 (cd benchmarks/pion && go build -o ../../zig-out/bin/pion-bench .)
 export LD_LIBRARY_PATH="$native/lib"
 
-# rtc-zig runs twice: with its default AES-128-GCM, and with ChaCha20-Poly1305,
-# the suite unpatched libdatachannel negotiates, for equal crypto.
-benches="rtc-bench|rtc-bench --chacha20|libdatachannel-bench|pion-bench"
+# rtc-zig runs three ways: as it ships (AES-128-GCM, RFC 9653 zero checksums
+# with itself); with CRC32c on every packet, as the others use with
+# themselves; and with CRC32c and ChaCha20-Poly1305, the suite unpatched
+# libdatachannel negotiates, for equal work per packet.
+all="rtc-bench|rtc-bench --crc32c|rtc-bench --chacha20 --crc32c|libdatachannel-bench|pion-bench"
+benches="$all"
 
 run() {
     count="$1"
@@ -58,5 +61,11 @@ fi
 run 10 connect 1
 run "$trials" connect-serial 50
 for n in 10 50 100 250 500; do run "$trials" connect "$n"; done
+
+# rtc-zig only: setup across runtime shards on one port, and small-message
+# latency behind 256 KiB transfers.
+benches="rtc-bench|rtc-bench --crc32c"
+for shards in 2 4 6; do run "$trials" connect 500 "$shards"; done
+run "$trials" hol 2000
 
 echo "results: $out"

@@ -8,12 +8,13 @@ import statistics
 import sys
 from collections import defaultdict
 
-IMPLEMENTATIONS = ["rtc-zig", "rtc-zig-chacha20", "libdatachannel", "pion"]
+IMPLEMENTATIONS = ["rtc-zig", "rtc-zig-crc32c", "rtc-zig-chacha20", "rtc-zig-chacha20-crc32c", "libdatachannel", "pion"]
 COLUMNS = {
     "rtt": ["p50_us", "p99_us", "p999_us", "cpu_us_per_round_trip"],
     "throughput": ["messages_per_second", "mib_per_second", "delivery_rate", "cpu_us_per_message"],
     "connect": ["total_ms", "p50_ms", "p99_ms", "rss_per_connection_kib", "cpu_ms_per_connection"],
     "connect-serial": ["p50_ms", "p99_ms", "max_ms"],
+    "hol": ["p50_us", "p99_us", "max_us", "sent_mib_per_second"],
 }
 
 runs = defaultdict(list)
@@ -41,14 +42,14 @@ def sort_key(args):
 
 for workload, columns in COLUMNS.items():
     print(f"\n{workload}")
-    print(f"{'args':<28} {'implementation':<17} " + " ".join(f"{c:>28}" for c in columns) + f" {'n':>3}")
+    print(f"{'args':<28} {'implementation':<24} " + " ".join(f"{c:>28}" for c in columns) + f" {'n':>3}")
     for args in sorted({a for a, _ in runs if a.split()[0] == workload}, key=sort_key):
         for impl in IMPLEMENTATIONS:
             results = runs.get((args, impl), [])
             if not results:
                 continue
             cells = [cell([r[c] for r in results]) for c in columns]
-            print(f"{args:<28} {impl:<17} " + " ".join(f"{c:>28}" for c in cells) + f" {len(results):>3}")
+            print(f"{args:<28} {impl:<24} " + " ".join(f"{c:>28}" for c in cells) + f" {len(results):>3}")
 
 if failures:
     print("\nfailed runs:", dict(failures))
