@@ -87,8 +87,6 @@ const Endpoint = struct {
     id: net.Socket,
     /// For a connected socket, the remote it is connected to, in wire form.
     remote: ?IpAddress = null,
-    incoming: [batch_size]udp.Incoming = undefined,
-    data: [batch_size * net.max_datagram]u8 = undefined,
 };
 
 const RouteKey = struct {
@@ -183,6 +181,10 @@ inbox: std.atomic.Value(?*Task) = .init(null),
 outgoing_endpoint: ?*Endpoint = null,
 outgoing: [batch_size]udp.Outgoing = undefined,
 outgoing_data: [batch_size][net.max_datagram]u8 = undefined,
+/// One receive batch for every endpoint: a batch is routed before the next
+/// is read, so endpoints need no buffers of their own.
+incoming: [batch_size]udp.Incoming = undefined,
+incoming_data: [batch_size * net.max_datagram]u8 = undefined,
 outgoing_count: usize = 0,
 
 pub fn init(rt: *Runtime, allocator: Allocator, io: Io, config: Config) !void {
@@ -235,8 +237,10 @@ pub fn initShards(shards: []Runtime, allocator: Allocator, io: Io, config: Confi
         if (i > 0) shard_config.bind.setPort(shards[0].shared.socket.local.getPort());
         try rt.init(allocator, io, shard_config);
         done += 1;
+        // Steering from the start lets each shard's own STUN discovery come
+        // back to it; indices not bound yet fall back to the kernel's hash.
+        if (builtin.os.tag == .linux and i == 0) try rt.shared.socket.steer(@intCast(shards.len));
     }
-    if (builtin.os.tag == .linux) try shards[0].shared.socket.steer(@intCast(shards.len));
 }
 
 /// Runs tasks still pending, so no poster waits forever, then frees
@@ -298,8 +302,8 @@ fn discoverReflexive(rt: *Runtime) !IpAddress {
         for (rt.config.stun_servers) |server| rt.shared.socket.send(rt.io, &.{.{ .to = rt.toWire(server), .data = message }});
         const deadline = rt.now() + 500 * std.time.ns_per_ms;
         while (rt.now() < deadline) {
-            const count = try rt.shared.socket.receive(rt.io, deadline -| rt.now(), &rt.shared.incoming, &rt.shared.data);
-            for (rt.shared.incoming[0..count]) |in| {
+            const count = try rt.shared.socket.receive(rt.io, deadline -| rt.now(), &rt.incoming, &rt.incoming_data);
+            for (rt.incoming[0..count]) |in| {
                 const m = stun.parse(in.data) catch continue;
                 if (m.class != .success or !std.mem.eql(u8, &m.transaction_id, &transaction)) continue;
                 return rt.fromWire(m.xor_mapped_address orelse m.mapped_address orelse continue);
@@ -501,9 +505,9 @@ fn timerValid(rt: *const Runtime, t: Timer) bool {
 }
 
 fn receiveFrom(rt: *Runtime, e: *Endpoint, wait_ns: ?u64) !void {
-    const count = try e.socket.receive(rt.io, wait_ns, &e.incoming, &e.data);
+    const count = try e.socket.receive(rt.io, wait_ns, &rt.incoming, &rt.incoming_data);
     const current = rt.now();
-    for (e.incoming[0..count]) |in| rt.route(current, e, in.from, in.data);
+    for (rt.incoming[0..count]) |in| rt.route(current, e, in.from, in.data);
 }
 
 fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: []const u8) void {

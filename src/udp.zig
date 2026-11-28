@@ -126,6 +126,9 @@ const PollPoller = struct {
     sockets: std.ArrayList(*Socket) = .empty,
     /// The first socket added, written once before other threads can wake.
     wake_target: ?*Socket = null,
+    /// Where the next scan for ready sockets starts, so busy sockets early in
+    /// the list cannot starve later ones.
+    next: usize = 0,
 
     const windows = builtin.os.tag == .windows;
     const PollFd = if (windows) WindowsSocket.PollFd else std.posix.pollfd;
@@ -168,12 +171,18 @@ const PollPoller = struct {
             std.posix.poll(fds, timeoutMs(wait_ns)) catch return 0;
         if (ready <= 0) return 0;
         var count: usize = 0;
-        for (fds, p.tokens.items) |fd, token| {
-            if (fd.revents == 0) continue;
-            if (count == tokens.len) break;
-            tokens[count] = token;
+        const start = if (p.next < fds.len) p.next else 0;
+        for (0..fds.len) |offset| {
+            const i = (start + offset) % fds.len;
+            if (fds[i].revents == 0) continue;
+            if (count == tokens.len) {
+                p.next = i;
+                return count;
+            }
+            tokens[count] = p.tokens.items[i];
             count += 1;
         }
+        p.next = (start + 1) % fds.len;
         return count;
     }
 
