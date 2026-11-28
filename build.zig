@@ -13,9 +13,11 @@ pub fn build(b: *std.Build) void {
     });
     rtc.addImport("mbedtls", mbedtls.bindings);
     rtc.linkLibrary(mbedtls.library);
+    rtc.linkLibrary(mbedtls.ecc);
 
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mbedtls.ecc_tests })).step);
 
     const integration = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
@@ -69,7 +71,9 @@ fn executable(
 
 const Mbedtls = struct {
     library: *std.Build.Step.Compile,
+    ecc: *std.Build.Step.Compile,
     bindings: *std.Build.Module,
+    ecc_tests: *std.Build.Module,
 };
 
 fn buildMbedtls(
@@ -80,10 +84,11 @@ fn buildMbedtls(
     const upstream = b.dependency("mbedtls", .{});
     const config = b.path("src/dtls");
 
+    // Crypto stays optimized in Debug builds so handshakes in tests are not needlessly slow.
+    const crypto_optimize: std.builtin.OptimizeMode = if (optimize == .debug) .safe else optimize;
     const module = b.createModule(.{
         .target = target,
-        // Crypto stays optimized in Debug builds so handshakes in tests are not needlessly slow.
-        .optimize = if (optimize == .debug) .safe else optimize,
+        .optimize = crypto_optimize,
         .link_libc = true,
     });
     module.addIncludePath(upstream.path("include"));
@@ -111,7 +116,28 @@ fn buildMbedtls(
     translate.addIncludePath(config);
     translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
 
-    return .{ .library = library, .bindings = translate.createModule() };
+    const bindings = translate.createModule();
+
+    // The ECDH and ECDSA that the config's *_ALT macros take out of Mbed TLS.
+    const ecc = b.createModule(.{
+        .root_source_file = b.path("src/dtls/ecc.zig"),
+        .target = target,
+        .optimize = crypto_optimize,
+        .link_libc = true,
+    });
+    ecc.addImport("mbedtls", bindings);
+    const ecc_library = b.addLibrary(.{ .name = "rtc-ecc", .root_module = ecc, .linkage = .static });
+
+    const ecc_tests = b.createModule(.{
+        .root_source_file = b.path("src/dtls/ecc.zig"),
+        .target = target,
+        .optimize = crypto_optimize,
+        .link_libc = true,
+    });
+    ecc_tests.addImport("mbedtls", bindings);
+    ecc_tests.linkLibrary(library);
+
+    return .{ .library = library, .ecc = ecc_library, .bindings = bindings, .ecc_tests = ecc_tests };
 }
 
 const mbedtls_sources = [_][]const u8{
