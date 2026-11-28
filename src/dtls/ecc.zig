@@ -278,3 +278,122 @@ test "ECDSA signatures verify and tampering is caught" {
         try testing.expectEqual(verify_failed, mbedtls_ecdsa_verify(&grp, &hash, hash.len, &q, &r, &s));
     }
 }
+
+test "ECDH secrets match Mbed TLS's generic multiplication" {
+    var prng = std.Random.DefaultPrng.init(3);
+    for ([_]c.mbedtls_ecp_group_id{ c.MBEDTLS_ECP_DP_SECP256R1, c.MBEDTLS_ECP_DP_SECP384R1, c.MBEDTLS_ECP_DP_CURVE25519 }) |id| {
+        var grp: c.mbedtls_ecp_group = undefined;
+        c.mbedtls_ecp_group_init(&grp);
+        defer c.mbedtls_ecp_group_free(&grp);
+        try testing.expectEqual(0, c.mbedtls_ecp_group_load(&grp, id));
+
+        var d_a: c.mbedtls_mpi = undefined;
+        var d_b: c.mbedtls_mpi = undefined;
+        var z: c.mbedtls_mpi = undefined;
+        for ([_]*c.mbedtls_mpi{ &d_a, &d_b, &z }) |m| c.mbedtls_mpi_init(m);
+        defer for ([_]*c.mbedtls_mpi{ &d_a, &d_b, &z }) |m| c.mbedtls_mpi_free(m);
+        var q_a: c.mbedtls_ecp_point = undefined;
+        var q_b: c.mbedtls_ecp_point = undefined;
+        var reference: c.mbedtls_ecp_point = undefined;
+        for ([_]*c.mbedtls_ecp_point{ &q_a, &q_b, &reference }) |q| c.mbedtls_ecp_point_init(q);
+        defer for ([_]*c.mbedtls_ecp_point{ &q_a, &q_b, &reference }) |q| c.mbedtls_ecp_point_free(q);
+
+        try testing.expectEqual(0, mbedtls_ecdh_gen_public(&grp, &d_a, &q_a, testRng, &prng));
+        try testing.expectEqual(0, mbedtls_ecdh_gen_public(&grp, &d_b, &q_b, testRng, &prng));
+        try testing.expectEqual(0, mbedtls_ecdh_compute_shared(&grp, &z, &q_b, &d_a, null, null));
+        try testing.expectEqual(0, c.mbedtls_ecp_mul(&grp, &reference, &d_a, &q_b, testRng, &prng));
+        var expected: [48]u8 = undefined;
+        var actual: [48]u8 = undefined;
+        const len = (grp.pbits + 7) / 8;
+        if (id == c.MBEDTLS_ECP_DP_CURVE25519) {
+            var written: usize = 0;
+            try testing.expectEqual(0, c.mbedtls_ecp_point_write_binary(&grp, &reference, c.MBEDTLS_ECP_PF_UNCOMPRESSED, &written, &expected, expected.len));
+            try testing.expectEqual(0, c.mbedtls_mpi_write_binary_le(&z, &actual, len));
+        } else {
+            var sec1: [97]u8 = undefined;
+            var written: usize = 0;
+            try testing.expectEqual(0, c.mbedtls_ecp_point_write_binary(&grp, &reference, c.MBEDTLS_ECP_PF_UNCOMPRESSED, &written, &sec1, sec1.len));
+            @memcpy(expected[0..len], sec1[1..][0..len]);
+            try testing.expectEqual(0, c.mbedtls_mpi_write_binary(&z, &actual, len));
+        }
+        try testing.expectEqualSlices(u8, expected[0..len], actual[0..len]);
+    }
+}
+
+test "X25519 matches RFC 7748 section 6.1" {
+    var grp: c.mbedtls_ecp_group = undefined;
+    c.mbedtls_ecp_group_init(&grp);
+    defer c.mbedtls_ecp_group_free(&grp);
+    try testing.expectEqual(0, c.mbedtls_ecp_group_load(&grp, c.MBEDTLS_ECP_DP_CURVE25519));
+
+    var alice: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&alice, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    var bob_public: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&bob_public, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    var shared: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&shared, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+
+    var d: c.mbedtls_mpi = undefined;
+    var z: c.mbedtls_mpi = undefined;
+    c.mbedtls_mpi_init(&d);
+    defer c.mbedtls_mpi_free(&d);
+    c.mbedtls_mpi_init(&z);
+    defer c.mbedtls_mpi_free(&z);
+    var q: c.mbedtls_ecp_point = undefined;
+    c.mbedtls_ecp_point_init(&q);
+    defer c.mbedtls_ecp_point_free(&q);
+    try testing.expectEqual(0, c.mbedtls_mpi_read_binary_le(&d, &alice, alice.len));
+    try testing.expectEqual(0, c.mbedtls_ecp_point_read_binary(&grp, &q, &bob_public, bob_public.len));
+    try testing.expectEqual(0, mbedtls_ecdh_compute_shared(&grp, &z, &q, &d, null, null));
+    var actual: [32]u8 = undefined;
+    try testing.expectEqual(0, c.mbedtls_mpi_write_binary_le(&z, &actual, actual.len));
+    try testing.expectEqualSlices(u8, &shared, &actual);
+}
+
+fn crossCheckEcdsa(comptime Ecdsa: type, id: c.mbedtls_ecp_group_id) !void {
+    const Hash = Ecdsa.Hash;
+    const len = Ecdsa.Curve.Fe.encoded_length;
+    var prng = std.Random.DefaultPrng.init(4);
+    var grp: c.mbedtls_ecp_group = undefined;
+    c.mbedtls_ecp_group_init(&grp);
+    defer c.mbedtls_ecp_group_free(&grp);
+    try testing.expectEqual(0, c.mbedtls_ecp_group_load(&grp, id));
+
+    var seed: [len]u8 = undefined;
+    prng.fill(&seed);
+    const key = try Ecdsa.KeyPair.generateDeterministic(seed);
+    var d: c.mbedtls_mpi = undefined;
+    var r: c.mbedtls_mpi = undefined;
+    var s_mpi: c.mbedtls_mpi = undefined;
+    for ([_]*c.mbedtls_mpi{ &d, &r, &s_mpi }) |m| c.mbedtls_mpi_init(m);
+    defer for ([_]*c.mbedtls_mpi{ &d, &r, &s_mpi }) |m| c.mbedtls_mpi_free(m);
+    var q: c.mbedtls_ecp_point = undefined;
+    c.mbedtls_ecp_point_init(&q);
+    defer c.mbedtls_ecp_point_free(&q);
+    const secret = key.secret_key.toBytes();
+    try testing.expectEqual(0, c.mbedtls_mpi_read_binary(&d, &secret, secret.len));
+    const public = key.public_key.toUncompressedSec1();
+    try testing.expectEqual(0, c.mbedtls_ecp_point_read_binary(&grp, &q, &public, public.len));
+
+    const message = "rtc-zig cross-check";
+    var hash: [Hash.digest_length]u8 = undefined;
+    Hash.hash(message, &hash, .{});
+
+    // Zig's ECDSA signs; this verifies.
+    const signature = try key.sign(message, null);
+    try testing.expectEqual(0, c.mbedtls_mpi_read_binary(&r, &signature.r, len));
+    try testing.expectEqual(0, c.mbedtls_mpi_read_binary(&s_mpi, &signature.s, len));
+    try testing.expectEqual(0, mbedtls_ecdsa_verify(&grp, &hash, hash.len, &q, &r, &s_mpi));
+
+    // This signs; Zig's ECDSA verifies.
+    try testing.expectEqual(0, mbedtls_ecdsa_sign(&grp, &r, &s_mpi, &d, &hash, hash.len, testRng, &prng));
+    var ours: Ecdsa.Signature = undefined;
+    try testing.expectEqual(0, c.mbedtls_mpi_write_binary(&r, &ours.r, len));
+    try testing.expectEqual(0, c.mbedtls_mpi_write_binary(&s_mpi, &ours.s, len));
+    try ours.verify(message, key.public_key);
+}
+
+test "ECDSA interoperates with Zig's standard library" {
+    try crossCheckEcdsa(std.crypto.sign.ecdsa.EcdsaP256Sha256, c.MBEDTLS_ECP_DP_SECP256R1);
+    try crossCheckEcdsa(std.crypto.sign.ecdsa.EcdsaP384Sha384, c.MBEDTLS_ECP_DP_SECP384R1);
+}
