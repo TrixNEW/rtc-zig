@@ -40,6 +40,13 @@ pub fn build(b: *std.Build) void {
     }
     b.step("interop", "Check interoperability with an echo peer, Pion by default (needs Go)").dependOn(&interop.step);
 
+    for ([_][]const u8{ "server", "client" }) |name| {
+        const exe = b.addExecutable(.{ .name = name, .root_module = executable(b, b.fmt("examples/{s}.zig", .{name}), rtc, target, optimize) });
+        const run = b.addRunArtifact(exe);
+        run.addPassthruArgs();
+        b.step(b.fmt("example-{s}", .{name}), b.fmt("Run the echo {s} example", .{name})).dependOn(&run.step);
+    }
+
     const bench = b.addExecutable(.{ .name = "rtc-bench", .root_module = executable(b, "benchmarks/rtc.zig", rtc, target, optimize) });
     const bench_step = b.step("bench", "Build the transport benchmark (run zig-out/bin/rtc-bench)");
     bench_step.dependOn(&b.addInstallArtifact(bench, .{}).step);
