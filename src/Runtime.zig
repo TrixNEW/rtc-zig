@@ -58,6 +58,9 @@ pub const Event = struct {
 
 const batch_size = 32;
 const max_routes_per_peer = 32;
+/// Outstanding binding requests remembered across all peers; older ones are
+/// forgotten, which only costs a retransmission.
+const max_transactions = 16384;
 const max_relays_per_peer = 4;
 
 const Endpoint = struct {
@@ -123,6 +126,10 @@ free: std.ArrayList(u32) = .empty,
 live: u32 = 0,
 routes: std.AutoHashMapUnmanaged(RouteKey, u32) = .empty,
 ufrags: std.AutoHashMapUnmanaged([8]u8, u32) = .empty,
+/// Binding requests sent on the shared socket, so their responses reach the
+/// right peer before the address is a verified route.
+transactions: std.AutoHashMapUnmanaged(stun.TransactionId, u32) = .empty,
+transaction_order: std.Deque(stun.TransactionId) = .empty,
 /// Dedicated and relay sockets, waited on alongside the shared one.
 extra: std.ArrayList(*Endpoint) = .empty,
 ready: std.ArrayList(bool) = .empty,
@@ -184,6 +191,8 @@ pub fn deinit(rt: *Runtime) void {
     rt.free.deinit(rt.allocator);
     rt.routes.deinit(rt.allocator);
     rt.ufrags.deinit(rt.allocator);
+    rt.transactions.deinit(rt.allocator);
+    rt.transaction_order.deinit(rt.allocator);
     rt.timers.deinit(rt.allocator);
     rt.dirty.deinit(rt.allocator);
     rt.flushing.deinit(rt.allocator);
@@ -415,18 +424,38 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
 
     const from = rt.fromWire(wire_from);
     const socket = if (from == .ip6) net.host_ip6 else net.host_ip4;
-    const index = rt.routes.get(.of(from)) orelse blk: {
-        // A first contact is a STUN request whose username names our ufrag.
-        if (!stun.isStun(data)) return;
+    // STUN never relies on address routes: requests name our ufrag and
+    // responses carry a transaction ID we chose, neither of which a spoofed
+    // source address can fake.
+    const index = if (stun.isStun(data)) blk: {
         const m = stun.parse(data) catch return;
-        const username = m.username orelse return;
-        if (m.class != .request or username.len < 9 or username[8] != ':') return;
-        break :blk rt.ufrags.get(username[0..8].*) orelse return;
-    };
+        if (m.class == .request) {
+            const username = m.username orelse return;
+            if (username.len < 9 or username[8] != ':') return;
+            break :blk rt.ufrags.get(username[0..8].*) orelse return;
+        }
+        if (rt.transactions.fetchRemove(m.transaction_id)) |entry| break :blk entry.value;
+        break :blk rt.routes.get(.of(from)) orelse return;
+    } else rt.routes.get(.of(from)) orelse return;
+
     const p = rt.slots.items[index].peer orelse return;
     p.handleReceive(current, socket, from, data);
-    rt.addRoute(index, from);
+    // Only a return path the peer verified with its own check may own a route.
+    if (p.agent.isVerified(socket, null, from)) rt.addRoute(index, from);
     p.markDirty();
+}
+
+fn rememberTransaction(rt: *Runtime, index: u32, data: []const u8) void {
+    if (data.len < stun.header_len or !stun.isStun(data) or data[0] != 0 or data[1] != 1) return;
+    const id = data[8..20].*;
+    if (rt.transaction_order.len >= max_transactions) {
+        const oldest = rt.transaction_order.popFront().?;
+        _ = rt.transactions.remove(oldest);
+    }
+    rt.transactions.put(rt.allocator, id, index) catch return;
+    rt.transaction_order.pushBack(rt.allocator, id) catch {
+        _ = rt.transactions.remove(id);
+    };
 }
 
 /// Re-registers a peer whose ICE restart changed its local ufrag.
@@ -443,7 +472,15 @@ fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
     const key: RouteKey = .of(address);
     const slot = &rt.slots.items[index];
     const entry = rt.routes.getOrPut(rt.allocator, key) catch return;
-    if (entry.found_existing and entry.value_ptr.* == index) return;
+    if (entry.found_existing) {
+        const owner = entry.value_ptr.*;
+        if (owner == index) return;
+        // A live connection keeps its address; one that has ended gives it up.
+        if (rt.slots.items[owner].peer) |other| switch (other.getState()) {
+            .closed, .failed => {},
+            else => return,
+        };
+    }
     if (slot.routes.items.len >= max_routes_per_peer) {
         if (!entry.found_existing) _ = rt.routes.remove(key);
         return;
@@ -506,7 +543,7 @@ fn drainTransmits(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
         } else {
             rt.queueOutgoing(endpoint, t.to, t.data);
         }
-        if (endpoint == rt.shared) rt.addRoute(index, t.to);
+        if (endpoint == rt.shared) rt.rememberTransaction(index, t.data);
     }
 }
 

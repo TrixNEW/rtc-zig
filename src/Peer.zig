@@ -413,7 +413,7 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
             p.agent.handleStun(now, socket, relay, from, &m, &p.outbox) catch {};
         },
         20...63 => {
-            if (!p.has_session or !p.agent.canReceiveFrom(socket, relay, from)) return;
+            if (!p.has_session or !p.agent.isVerified(socket, relay, from)) return;
             p.session.feed(now, data) catch return p.fail(.dtls_failed);
             while (true) {
                 const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);

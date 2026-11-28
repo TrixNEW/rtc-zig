@@ -101,3 +101,130 @@ test "runtimes connect over loopback and exchange messages" {
     pair.a.destroyPeer(ha);
     pair.b.destroyPeer(hb);
 }
+
+const Trio = struct {
+    threaded: std.Io.Threaded,
+    certificate: rtc.Certificate,
+    server: rtc.Runtime,
+    v: rtc.Runtime,
+    m: rtc.Runtime,
+    /// Per client: the client peer, its server-side peer, and its channel.
+    links: [2]struct { client: rtc.Runtime.Handle, server: rtc.Runtime.Handle, channel: rtc.Peer.Channel },
+    received_on_server: [2]usize = .{ 0, 0 },
+
+    fn runtimes(t: *Trio) [3]*rtc.Runtime {
+        return .{ &t.server, &t.v, &t.m };
+    }
+
+    /// The server slot that datagrams from `address` are routed to.
+    fn routeOf(t: *Trio, address: rtc.IpAddress) ?u32 {
+        var it = t.server.routes.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr;
+            if (key.port == address.getPort() and std.mem.eql(u8, key.bytes[0..4], &address.ip4.bytes)) return entry.value_ptr.*;
+        }
+        return null;
+    }
+
+    fn pump(t: *Trio) !void {
+        for (t.runtimes()) |rt| {
+            try rt.poll(1 * std.time.ns_per_ms);
+            while (rt.pollEvent()) |e| {
+                if (rt != &t.server or e.event != .message) continue;
+                for (t.links, 0..) |link, i| {
+                    if (link.server.index == e.peer.index) t.received_on_server[i] += 1;
+                }
+            }
+        }
+    }
+
+    /// Connects a client. With `hide_candidates`, the server learns the client's
+    /// address only from its checks, as with a client behind NAT.
+    fn connect(t: *Trio, client: *rtc.Runtime, which: usize, hide_candidates: bool) !void {
+        const hc = try client.createPeer(.{ .certificate = &t.certificate, .seed = undefined }, .{});
+        const hs = try t.server.createPeer(.{ .certificate = &t.certificate, .seed = undefined }, .{});
+        const pc = client.peer(hc).?;
+        const ps = t.server.peer(hs).?;
+        const channel = try pc.createChannel(.{ .label = "data" });
+        var offer_buffer: [4096]u8 = undefined;
+        var offer: std.Io.Writer = .fixed(&offer_buffer);
+        try pc.createOffer(client.now(), &offer);
+        var stripped: [4096]u8 = undefined;
+        var len: usize = 0;
+        var lines = std.mem.splitSequence(u8, offer.buffered(), "\r\n");
+        while (lines.next()) |line| {
+            if (line.len == 0 or (hide_candidates and std.mem.startsWith(u8, line, "a=candidate"))) continue;
+            @memcpy(stripped[len..][0..line.len], line);
+            @memcpy(stripped[len + line.len ..][0..2], "\r\n");
+            len += line.len + 2;
+        }
+        try ps.setRemoteDescription(t.server.now(), .offer, stripped[0..len]);
+        var answer_buffer: [4096]u8 = undefined;
+        var answer: std.Io.Writer = .fixed(&answer_buffer);
+        try ps.createAnswer(t.server.now(), &answer);
+        try pc.setRemoteDescription(client.now(), .answer, answer.buffered());
+        t.links[which] = .{ .client = hc, .server = hs, .channel = channel };
+    }
+};
+
+test "a spoofed check cannot steal another client's route" {
+    var t: Trio = undefined;
+    t.threaded = .init(testing.allocator, .{});
+    defer t.threaded.deinit();
+    const io = t.threaded.io();
+    var prng = std.Random.DefaultPrng.init(31);
+    try t.certificate.generate(prng.random());
+    defer t.certificate.deinit();
+    const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
+    try t.server.init(testing.allocator, io, .{ .bind = loopback });
+    defer t.server.deinit();
+    try t.v.init(testing.allocator, io, .{ .bind = loopback });
+    defer t.v.deinit();
+    try t.m.init(testing.allocator, io, .{ .bind = loopback });
+    defer t.m.deinit();
+    t.received_on_server = .{ 0, 0 };
+
+    try t.connect(&t.v, 0, true);
+    try t.connect(&t.m, 1, false);
+
+    // M's client knows the ICE credentials of its own server-side peer, so it can
+    // build a request that passes integrity, and it forges V's source address
+    // before V's own checks arrive.
+    const victim = t.server.peer(t.links[1].server).?;
+    var buffer: [256]u8 = undefined;
+    const id: [12]u8 = @splat(0x42);
+    var b = try rtc.stun.Builder.init(&buffer, .binding, .request, &id);
+    var username: [64]u8 = undefined;
+    try b.add(.username, try std.fmt.bufPrint(&username, "{s}:attacker", .{victim.agent.localUfrag()}));
+    try b.addU32(.priority, 1);
+    try b.addU64(.ice_controlling, std.math.maxInt(u64));
+    try b.addIntegrity(victim.agent.localPwd());
+    try b.addFingerprint();
+    const spoof = b.finish();
+    const v_address = t.v.localAddress();
+
+    const start = t.server.now();
+    while (t.server.now() - start < 10 * std.time.ns_per_s) {
+        t.v.shared.socket.send(io, &.{.{ .to = t.server.localAddress(), .data = spoof }});
+        try t.pump();
+        try testing.expect(t.routeOf(v_address) != t.links[1].server.index);
+        const v = t.v.peer(t.links[0].client).?;
+        const m = t.m.peer(t.links[1].client).?;
+        if (v.getState() == .connected and m.getState() == .connected) break;
+    }
+
+    // V keeps working: its messages still reach its own server-side peer.
+    const v = t.v.peer(t.links[0].client).?;
+    try testing.expectEqual(rtc.Peer.State.connected, v.getState());
+    for (0..20) |_| try v.send(t.links[0].channel, "still mine", false);
+    const deadline = t.server.now() + 5 * std.time.ns_per_s;
+    while (t.server.now() < deadline and t.received_on_server[0] < 20) {
+        t.v.shared.socket.send(io, &.{.{ .to = t.server.localAddress(), .data = spoof }});
+        try t.pump();
+        try testing.expect(t.routeOf(v_address) != t.links[1].server.index);
+    }
+    try testing.expectEqual(@as(?u32, t.links[0].server.index), t.routeOf(v_address));
+    try testing.expectEqual(@as(usize, 20), t.received_on_server[0]);
+    try testing.expectEqual(@as(usize, 0), t.received_on_server[1]);
+    try testing.expectEqual(rtc.Peer.State.connected, v.getState());
+}
