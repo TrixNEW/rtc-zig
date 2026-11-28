@@ -87,6 +87,9 @@ const max_check_attempts = 7;
 const max_gather_attempts = 4;
 /// How long the controlling agent waits for a better pair before nominating.
 const nomination_wait_ms = 100;
+/// Peer-reflexive candidates learned from requests. Each one earns a
+/// triggered check to an address nobody vouched for, so they stay few.
+const max_peer_reflexive = 4;
 
 const Credential = struct {
     bytes: [256]u8 = undefined,
@@ -122,6 +125,8 @@ const Pair = struct {
     nominate: bool = false,
     nominated: bool = false,
     attempts: u8 = 0,
+    /// Role the last check claimed, which decides how a 487 is resolved.
+    role: Role = .controlling,
     transaction: stun.TransactionId = undefined,
     retransmit_at: u64 = 0,
 };
@@ -144,6 +149,10 @@ pub const Agent = struct {
     tie_breaker: u64,
     local_ufrag: Credential,
     local_pwd: Credential,
+    /// Credentials from before a restart, still answered until the remote
+    /// shows it has the new ones, so consent survives slow signaling.
+    previous_ufrag: ?Credential = null,
+    previous_pwd: ?Credential = null,
     remote_ufrag: ?Credential = null,
     remote_pwd: ?Credential = null,
     remote_complete: bool = false,
@@ -241,23 +250,38 @@ pub const Agent = struct {
     pub fn setRole(a: *Agent, role: Role) void {
         if (a.config.lite or a.role == role) return;
         a.role = role;
+        // `nominate` means something different in each role, and a pending
+        // nomination timer would otherwise stay due forever once controlled.
+        a.nominate_at = null;
+        for (a.pairs.items) |*p| p.nominate = false;
         a.recomputePriorities();
     }
 
     /// Starts over with fresh local credentials (RFC 8445 section 9). The
-    /// current path keeps carrying data until the new checks select another.
+    /// current path keeps carrying data, and consent keeps running on the old
+    /// credentials, until the new checks select another.
     pub fn restart(a: *Agent) void {
+        a.previous_ufrag = a.local_ufrag;
+        a.previous_pwd = a.local_pwd;
         a.generateCredentials();
-        a.remote_ufrag = null;
-        a.remote_pwd = null;
         a.remote_complete = false;
+    }
+
+    /// The local ufrag from before a restart that is still being answered.
+    pub fn previousUfrag(a: *const Agent) ?[]const u8 {
+        return if (a.previous_ufrag) |*u| u.slice() else null;
     }
 
     pub fn setRemoteCredentials(a: *Agent, ufrag: []const u8, pwd: []const u8) error{InvalidCredentials}!void {
         if (ufrag.len == 0 or ufrag.len > 256 or pwd.len == 0 or pwd.len > 256) return error.InvalidCredentials;
-        if (a.remote_ufrag) |current| {
-            if (std.mem.eql(u8, current.slice(), ufrag) and std.mem.eql(u8, a.remote_pwd.?.slice(), pwd)) return;
-        }
+        const current = a.remote_ufrag orelse {
+            // Checks that arrived before the description keep their pairs.
+            a.remote_ufrag = .init(ufrag);
+            a.remote_pwd = .init(pwd);
+            if (a.state == .new and a.remote.items.len > 0) a.setState(.checking);
+            return;
+        };
+        if (std.mem.eql(u8, current.slice(), ufrag) and std.mem.eql(u8, a.remote_pwd.?.slice(), pwd)) return;
 
         // New remote credentials mean a restart, so earlier checks are meaningless now.
         const previous = if (a.selected) |index| a.pairs.items[index] else null;
@@ -279,7 +303,7 @@ pub const Agent = struct {
     }
 
     pub fn addRemoteCandidate(a: *Agent, candidate: Candidate) error{ OutOfMemory, TooManyCandidates }!void {
-        if (candidate.kind == .prflx) return;
+        if (candidate.kind == .prflx or !isUnicast(candidate.address)) return;
         for (a.remote.items) |*existing| {
             if (existing.address.eql(&candidate.address)) {
                 if (existing.kind == .prflx) existing.* = candidate;
@@ -526,16 +550,28 @@ pub const Agent = struct {
     }
 
     fn handleRequest(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message, outbox: *net.Outbox) !void {
-        if (m.method != .binding or !m.has_fingerprint) return;
+        if (m.method != .binding or !m.has_fingerprint or m.unknown_required) return;
 
         // Unauthenticated requests get no answer, so a spoofed source cannot use us to reflect traffic.
         const username = m.username orelse return;
         const colon = std.mem.indexOfScalar(u8, username, ':') orelse return;
-        if (!std.mem.eql(u8, username[0..colon], a.local_ufrag.slice())) return;
+        const local = username[0..colon];
+        if (a.previous_ufrag) |*previous| {
+            if (std.mem.eql(u8, local, previous.slice())) {
+                // The remote has not switched yet: keep its consent on the old credentials.
+                if (!m.verifyIntegrity(a.previous_pwd.?.slice())) return;
+                try a.respondWith(base, from, m, null, a.previous_pwd.?.slice(), outbox);
+                if (a.config.lite and a.isSelected(base, from)) a.refreshConsent(now);
+                return;
+            }
+        }
+        if (!std.mem.eql(u8, local, a.local_ufrag.slice())) return;
         if (a.remote_ufrag) |remote| {
             if (!std.mem.eql(u8, username[colon + 1 ..], remote.slice())) return;
         }
         if (!m.verifyIntegrity(a.local_pwd.slice())) return;
+        a.previous_ufrag = null;
+        a.previous_pwd = null;
 
         if (!a.config.lite) {
             if (a.role == .controlling and m.ice_controlling != null) {
@@ -549,21 +585,28 @@ pub const Agent = struct {
         }
         try a.respond(base, from, m, null, outbox);
 
-        const remote = try a.remoteFor(from, m.priority orelse 0);
+        const remote = a.remoteFor(from, m.priority orelse 0) catch |err| switch (err) {
+            error.TooManyCandidates => return,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         try a.addPair(base, remote);
         const index = a.findPair(base, remote) orelse return;
         const pair = &a.pairs.items[index];
 
         if (a.config.lite) {
-            // A lite agent never checks, so an authenticated request is what validates the pair.
+            // A lite agent never checks, so an authenticated request is all that
+            // validates a pair. The remote chooses what it sends, including the
+            // source address, so the first selection is final: later requests
+            // cannot steer our traffic at some other address.
             pair.state = .succeeded;
-            if (m.use_candidate) {
-                pair.nominated = true;
-                a.select(now, index);
-            } else if (a.selected == null) {
+            if (a.selected == null) {
+                pair.nominated = m.use_candidate;
                 a.select(now, index);
             }
-            if (a.selected == index) a.refreshConsent(now);
+            if (a.selected == index) {
+                if (m.use_candidate) pair.nominated = true;
+                a.refreshConsent(now);
+            }
             return;
         }
 
@@ -586,11 +629,14 @@ pub const Agent = struct {
         }
     }
 
-    fn remoteFor(a: *Agent, address: IpAddress, priority: u32) !u16 {
+    fn remoteFor(a: *Agent, address: IpAddress, priority: u32) error{ OutOfMemory, TooManyCandidates }!u16 {
+        var peer_reflexive: usize = 0;
         for (a.remote.items, 0..) |c, i| {
             if (c.address.eql(&address)) return @intCast(i);
+            if (c.kind == .prflx) peer_reflexive += 1;
         }
-        if (a.remote.items.len >= a.config.max_remote_candidates) return error.TooManyCandidates;
+        if (a.remote.items.len >= a.config.max_remote_candidates or peer_reflexive >= max_peer_reflexive)
+            return error.TooManyCandidates;
         var foundation_buffer: [16]u8 = undefined;
         try a.remote.append(a.allocator, .{
             .kind = .prflx,
@@ -601,7 +647,16 @@ pub const Agent = struct {
         return @intCast(a.remote.items.len - 1);
     }
 
+    fn isSelected(a: *const Agent, base: u8, from: IpAddress) bool {
+        const p = a.pairs.items[a.selected orelse return false];
+        return p.base == base and a.remote.items[p.remote].address.eql(&from);
+    }
+
     fn respond(a: *Agent, base: u8, to: IpAddress, request: *const stun.Message, error_code: ?u16, outbox: *net.Outbox) !void {
+        return a.respondWith(base, to, request, error_code, a.local_pwd.slice(), outbox);
+    }
+
+    fn respondWith(a: *Agent, base: u8, to: IpAddress, request: *const stun.Message, error_code: ?u16, pwd: []const u8, outbox: *net.Outbox) !void {
         const space = try outbox.reserve(a.allocator, 160);
         const class: stun.Class = if (error_code == null) .success else .failure;
         var b = try stun.Builder.init(space, .binding, class, &request.transaction_id);
@@ -610,7 +665,7 @@ pub const Agent = struct {
         } else {
             try b.addXorAddress(.xor_mapped_address, to);
         }
-        try b.addIntegrity(a.local_pwd.slice());
+        try b.addIntegrity(pwd);
         try b.addFingerprint();
         try a.commit(base, to, b.finish().len, outbox);
     }
@@ -629,7 +684,7 @@ pub const Agent = struct {
     }
 
     fn handleResponse(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message, outbox: *net.Outbox) !void {
-        if (m.method != .binding) return;
+        if (m.method != .binding or m.unknown_required) return;
 
         for (a.gathers.items) |*g| {
             if (g.done or !std.mem.eql(u8, &g.transaction, &m.transaction_id)) continue;
@@ -668,7 +723,10 @@ pub const Agent = struct {
 
         if (m.class == .failure) {
             if (m.error_code == 487) {
-                a.setRole(if (a.role == .controlling) .controlled else .controlling);
+                // Switch away from the role this check claimed, not the current
+                // one, or a second 487 for the same conflict switches back
+                // (RFC 8445 section 7.2.5.1).
+                if (a.role == pair.role) a.setRole(if (pair.role == .controlling) .controlled else .controlling);
                 pair.state = .waiting;
                 pair.attempts = 0;
                 try a.sendCheck(now, @intCast(index), outbox);
@@ -790,6 +848,7 @@ pub const Agent = struct {
         const pair = &a.pairs.items[index];
         if (pair.attempts == 0) a.random.bytes(&pair.transaction);
         pair.state = .in_progress;
+        pair.role = a.role;
         pair.attempts += 1;
         const rto: u64 = @min(@as(u64, initial_rto_ms) << @intCast(pair.attempts - 1), max_rto_ms);
         pair.retransmit_at = now + rto * ms;
@@ -843,9 +902,10 @@ pub const Agent = struct {
             return next;
         }
         if (a.remote_ufrag != null) {
+            const pacing = !a.hasNomination();
             for (a.pairs.items) |p| {
                 if (p.state == .in_progress) consider(&next, p.retransmit_at);
-                if (p.state == .waiting and !a.hasNomination()) consider(&next, a.next_check_at);
+                if (p.state == .waiting and pacing) consider(&next, a.next_check_at);
             }
         }
         if (a.nominate_at) |at| consider(&next, at);
@@ -888,7 +948,7 @@ pub const Agent = struct {
             if (a.selected != null and now >= a.consent_at) try a.sendConsent(now, outbox);
         }
         if (a.selected != null and a.state == .connected and
-            now - a.last_response > 2 * @as(u64, a.config.consent_interval_ms) * ms)
+            now -| a.last_response > 2 * @as(u64, a.config.consent_interval_ms) * ms)
         {
             a.setState(.disconnected);
         }
@@ -911,9 +971,9 @@ pub const Agent = struct {
             try a.sendCheck(now, @intCast(i), outbox);
         }
 
-        if (a.nominate_at) |at| {
-            if (now >= at and a.role == .controlling) {
-                a.nominate_at = null;
+        if (a.nominate_at) |at| if (now >= at) {
+            a.nominate_at = null;
+            if (a.role == .controlling) {
                 if (a.bestSucceeded()) |best| {
                     const p = &a.pairs.items[best];
                     p.nominate = true;
@@ -921,7 +981,7 @@ pub const Agent = struct {
                     try a.sendCheck(now, best, outbox);
                 }
             }
-        }
+        };
 
         if (a.hasNomination() or now < a.next_check_at) return;
         var best: ?u16 = null;
@@ -937,11 +997,11 @@ pub const Agent = struct {
     }
 
     fn sendConsent(a: *Agent, now: u64, outbox: *net.Outbox) !void {
+        a.consent_at = now + a.consentInterval();
         const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
         const p = a.pairs.items[a.selected.?];
         a.consent_transactions[1] = a.consent_transactions[0];
         a.random.bytes(&a.consent_transactions[0]);
-        a.consent_at = now + a.consentInterval();
         try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, false, outbox);
     }
 
@@ -950,6 +1010,16 @@ pub const Agent = struct {
         a.setState(.closed);
     }
 };
+
+/// Signaled candidates go nowhere useful, or somewhere they should not, when
+/// they name port 0, an unspecified address, or a multicast or broadcast group.
+fn isUnicast(address: IpAddress) bool {
+    if (address.getPort() == 0) return false;
+    return switch (address) {
+        .ip4 => |ip| !std.mem.allEqual(u8, &ip.bytes, 0) and ip.bytes[0] < 224,
+        .ip6 => |ip| !std.mem.allEqual(u8, &ip.bytes, 0) and ip.bytes[0] != 0xff,
+    };
+}
 
 fn foundationOf(buffer: *[16]u8, kind: Candidate.Kind, base: IpAddress, server: ?IpAddress) []const u8 {
     var hash = std.hash.Wyhash.init(@backingInt(kind));
@@ -992,14 +1062,23 @@ const TestNet = struct {
         }
     }
 
+    /// Fires a due timer. Handling a timeout must always move it into the
+    /// future; a deadline left in the past makes the caller spin.
+    fn tick(t: *TestNet, agent: *Agent, out: *net.Outbox) !void {
+        const at = agent.timeout() orelse return;
+        if (at > t.now) return;
+        try agent.handleTimeout(t.now, out);
+        if (agent.timeout()) |next| try testing.expect(next > t.now);
+    }
+
     fn run(t: *TestNet, until_ns: u64) !void {
         while (t.now < until_ns) {
             try t.deliver(&t.a_out, t.a_address, t.b, &t.b_out);
             try t.deliver(&t.b_out, t.b_address, t.a, &t.a_out);
             const next = @min(t.a.timeout() orelse until_ns, t.b.timeout() orelse until_ns);
             if (t.a_out.isEmpty() and t.b_out.isEmpty()) t.now = @max(t.now, @min(next, until_ns));
-            if (t.a.timeout()) |at| if (at <= t.now) try t.a.handleTimeout(t.now, &t.a_out);
-            if (t.b.timeout()) |at| if (at <= t.now) try t.b.handleTimeout(t.now, &t.b_out);
+            try t.tick(t.a, &t.a_out);
+            try t.tick(t.b, &t.b_out);
             if (t.a.state == .connected and t.b.state == .connected and
                 t.a.selected != null and t.a.pairs.items[t.a.selected.?].nominated and
                 t.b.selected != null and t.b.pairs.items[t.b.selected.?].nominated) return;
@@ -1111,4 +1190,164 @@ test "consent expires without responses" {
     try testing.expect(saw_disconnected);
     try testing.expectEqual(State.failed, a.state);
     try testing.expect(t.now - start <= 31 * std.time.ns_per_s);
+}
+
+/// Hands every datagram in `from` to `to` as if it came from `source`.
+fn deliverFrom(now: u64, from: *net.Outbox, source: IpAddress, to: *Agent, to_out: *net.Outbox) !usize {
+    var buffer: [net.max_datagram]u8 = undefined;
+    var count: usize = 0;
+    while (from.pop(&buffer)) |datagram| {
+        const m = try stun.parse(datagram.data);
+        try to.handleStun(now, datagram.socket, null, source, &m, to_out);
+        count += 1;
+    }
+    return count;
+}
+
+fn drain(outbox: *net.Outbox) usize {
+    var buffer: [net.max_datagram]u8 = undefined;
+    var count: usize = 0;
+    while (outbox.pop(&buffer)) |_| count += 1;
+    return count;
+}
+
+test "a role change cancels a pending nomination" {
+    var seed = std.Random.DefaultPrng.init(6);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    a.nominate_at = 5 * ms;
+    a.setRole(.controlled);
+    try testing.expect(a.nominate_at == null);
+    try testing.expect(a.timeout() == null);
+}
+
+test "a second 487 for the same conflict keeps the new role" {
+    var seed = std.Random.DefaultPrng.init(7);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    const a_address = try IpAddress.parse("10.0.0.1", 1000);
+    try a.addHost(net.host_ip4, a_address);
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    for ([_]u16{ 2000, 2001 }) |port| try a.addRemoteCandidate(.{
+        .kind = .host,
+        .address = try IpAddress.parse("10.0.0.2", port),
+        .priority = Candidate.computePriority(.host, port),
+        .foundation = .init("x"),
+    });
+    var out: net.Outbox = .init(64);
+    defer out.deinit(testing.allocator);
+    try a.sendCheck(0, 0, &out);
+    try a.sendCheck(0, 1, &out);
+    _ = drain(&out);
+
+    for (0..2) |i| {
+        var buffer: [256]u8 = undefined;
+        var builder = try stun.Builder.init(&buffer, .binding, .failure, &a.pairs.items[i].transaction);
+        try builder.addErrorCode(487, "Role Conflict");
+        try builder.addIntegrity(b.localPwd());
+        try builder.addFingerprint();
+        const m = try stun.parse(builder.finish());
+        try a.handleStun(0, net.host_ip4, null, a.remote.items[a.pairs.items[i].remote].address, &m, &out);
+        try testing.expectEqual(Role.controlled, a.role);
+    }
+}
+
+test "an ICE restart keeps answering the old credentials" {
+    var seed = std.Random.DefaultPrng.init(8);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+
+    _ = drain(&t.a_out);
+    _ = drain(&t.b_out);
+    a.restart();
+    try testing.expect(a.previousUfrag() != null);
+    // Until the new answer arrives, b still checks consent with what it knows.
+    t.now += 10 * std.time.ns_per_s;
+    try b.sendConsent(t.now, &t.b_out);
+    try testing.expectEqual(@as(usize, 1), try deliverFrom(t.now, &t.b_out, t.b_address, &a, &t.a_out));
+    try testing.expectEqual(@as(usize, 1), try deliverFrom(t.now, &t.a_out, t.a_address, &b, &t.b_out));
+    try testing.expectEqual(t.now, b.last_response);
+
+    // a's own consent keeps running too, and its timer moves forward.
+    try a.handleTimeout(a.consent_at, &t.a_out);
+    try testing.expect(a.timeout().? > a.consent_at - 1);
+    try testing.expectEqual(State.connected, a.state);
+}
+
+test "peer-reflexive candidates from requests are capped" {
+    var seed = std.Random.DefaultPrng.init(9);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    try a.addHost(net.host_ip4, try IpAddress.parse("10.0.0.1", 1000));
+    try b.addHost(net.host_ip4, try IpAddress.parse("10.0.0.2", 2000));
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+
+    var a_out: net.Outbox = .init(64);
+    defer a_out.deinit(testing.allocator);
+    var b_out: net.Outbox = .init(64);
+    defer b_out.deinit(testing.allocator);
+    // One remote that knows its credentials claims to be at twenty addresses.
+    for (0..20) |i| {
+        var transaction: stun.TransactionId = undefined;
+        seed.random().bytes(&transaction);
+        try a.writeCheck(0, try IpAddress.parse("10.0.0.2", 2000), &transaction, b.localUfrag(), false, &a_out);
+        _ = try deliverFrom(0, &a_out, try IpAddress.parse("192.0.2.1", @intCast(3000 + i)), &b, &b_out);
+    }
+    try testing.expectEqual(@as(usize, max_peer_reflexive), b.remote.items.len);
+    // A response per request, plus at most one triggered check per learned address.
+    try testing.expect(drain(&b_out) <= 20 + max_peer_reflexive);
+}
+
+test "checks that arrive before the answer are kept" {
+    var seed = std.Random.DefaultPrng.init(10);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    const a_address = try IpAddress.parse("10.0.0.1", 1000);
+    try a.addHost(net.host_ip4, a_address);
+    try b.addHost(net.host_ip4, try IpAddress.parse("10.0.0.2", 2000));
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+
+    var a_out: net.Outbox = .init(64);
+    defer a_out.deinit(testing.allocator);
+    var b_out: net.Outbox = .init(64);
+    defer b_out.deinit(testing.allocator);
+    var transaction: stun.TransactionId = undefined;
+    seed.random().bytes(&transaction);
+    try a.writeCheck(0, try IpAddress.parse("10.0.0.2", 2000), &transaction, b.localUfrag(), false, &a_out);
+    _ = try deliverFrom(0, &a_out, a_address, &b, &b_out);
+    try testing.expectEqual(@as(usize, 1), b.pairs.items.len);
+
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+    try testing.expectEqual(@as(usize, 1), b.pairs.items.len);
+    try testing.expect(b.remote.items[0].address.eql(&a_address));
+    try testing.expectEqual(State.checking, b.state);
+}
+
+test "a lite agent keeps its first selected address" {
+    var seed = std.Random.DefaultPrng.init(11);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{ .lite = true }, .controlled);
+    defer b.deinit();
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
+
+    // The remote spoofs a victim's address with a nominating, high-priority request.
+    var transaction: stun.TransactionId = undefined;
+    seed.random().bytes(&transaction);
+    try a.writeCheck(0, t.b_address, &transaction, b.localUfrag(), true, &t.a_out);
+    _ = try deliverFrom(t.now, &t.a_out, try IpAddress.parse("192.0.2.1", 4000), &b, &t.b_out);
+    try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
 }
