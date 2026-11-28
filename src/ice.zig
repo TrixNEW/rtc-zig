@@ -479,6 +479,13 @@ pub const Agent = struct {
     }
 
     pub fn isVerified(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
+        // Nearly every datagram arrives on the selected pair.
+        if (a.selected) |index| {
+            const p = a.pairs.items[index];
+            const base = a.bases.items[p.base];
+            if (p.state == .succeeded and base.socket == socket and base.relay == relay and
+                a.remote.items[p.remote].address.eql(&from)) return true;
+        }
         const base = a.baseIndex(socket, relay) orelse return false;
         for (a.pairs.items) |p| {
             if (p.base != base or !a.remote.items[p.remote].address.eql(&from)) continue;

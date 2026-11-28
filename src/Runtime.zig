@@ -529,6 +529,7 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
     // STUN never relies on address routes: requests name our ufrag and
     // responses carry a transaction ID we chose, neither of which a spoofed
     // source address can fake.
+    const owner = rt.routes.get(.of(from));
     const index = if (stun.isStun(data)) blk: {
         const m = stun.parse(data) catch return;
         if (m.class == .request) {
@@ -537,13 +538,13 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
             break :blk rt.ufrags.get(username[0..8].*) orelse return;
         }
         if (rt.transactions.fetchRemove(m.transaction_id)) |entry| break :blk entry.value;
-        break :blk rt.routes.get(.of(from)) orelse return;
-    } else rt.routes.get(.of(from)) orelse return;
+        break :blk owner orelse return;
+    } else owner orelse return;
 
     const p = rt.slots.items[index].peer orelse return;
     p.handleReceive(current, socket, from, data);
     // Only a return path the peer verified with its own check may own a route.
-    if (p.agent.isVerified(socket, null, from)) rt.addRoute(index, from);
+    if (owner != index and p.agent.isVerified(socket, null, from)) rt.addRoute(index, from);
     p.markDirty();
 }
 

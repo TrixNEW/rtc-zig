@@ -61,7 +61,6 @@ pub const Stream = struct {
     /// Bytes accepted but not yet cut into chunks.
     buffered: usize = 0,
     low_threshold: usize = 0,
-    reset_pending: bool = false,
 };
 
 pub const Sender = struct {
