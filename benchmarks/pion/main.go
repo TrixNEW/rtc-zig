@@ -1,3 +1,5 @@
+//go:build linux
+
 // Command pion-bench is the Pion side of the transport benchmarks. Same
 // workloads and JSON output as benchmarks/rtc.zig: two peer connections in
 // one process over loopback, with DTLS and SCTP.
@@ -5,8 +7,6 @@
 //	pion-bench rtt <round trips>
 //	pion-bench throughput <message size> <seconds> [reliable|unreliable]
 //	pion-bench connect <connections>
-//go:build linux
-
 package main
 
 import (
