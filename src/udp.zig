@@ -184,11 +184,19 @@ const LinuxSocket = struct {
                 }, .len = 0 };
             }
             var sent: usize = 0;
+            var retried: ?usize = null;
             while (sent < n) {
                 const rc = linux.sendmmsg(s.handle, headers[sent..n].ptr, @intCast(n - sent), 0);
                 switch (linux.errno(rc)) {
                     .SUCCESS => sent += rc,
                     .INTR => {},
+                    // Netfilter refuses a conntrack entry when both ends open the same UDP
+                    // flow at once; the entry exists by now, so a second try goes through.
+                    .PERM => if (retried == sent) {
+                        sent += 1;
+                    } else {
+                        retried = sent;
+                    },
                     .AGAIN => {
                         // The send buffer is full: wait briefly for room, then treat the
                         // rest as lost, which retransmission and congestion control handle.
