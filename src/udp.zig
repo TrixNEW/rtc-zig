@@ -21,42 +21,185 @@ pub const Outgoing = struct {
 /// Kernel buffers sized for bursts from many peers on one socket.
 const buffer_bytes = 4 << 20;
 
+pub const Options = struct {
+    /// For an IPv6 address, accept IPv4 too.
+    dual_stack: bool = false,
+    /// Join the `SO_REUSEPORT` group on the address (Linux only).
+    reuse_port: bool = false,
+    /// Connect to this remote, so the kernel delivers its datagrams here
+    /// rather than to the group's unconnected sockets (Linux only).
+    connect: ?IpAddress = null,
+};
+
 pub const Socket = switch (builtin.os.tag) {
     .windows => WindowsSocket,
     .linux => LinuxSocket,
     else => PosixSocket,
 };
 
-pub const max_wait = 4096;
+/// Waits on many sockets at once and can be woken from other threads.
+/// Each socket is registered with a nonzero token that `wait` hands back
+/// when it is readable.
+pub const Poller = if (builtin.os.tag == .linux) EpollPoller else PollPoller;
 
-/// Waits until at least one socket is readable, setting `ready[i]` for each
-/// one that is. Returns false on timeout. Uses poll(2) or WSAPoll, which is
-/// linear in the number of sockets; enough for the few sockets of a shared
-/// runtime plus its dedicated and relay sockets.
-pub fn wait(sockets: []const *Socket, wait_ns: ?u64, ready: []bool) bool {
-    std.debug.assert(sockets.len <= max_wait and ready.len >= sockets.len);
-    const timeout_ms: i32 = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(i32))) else -1;
-    if (builtin.os.tag == .windows) {
-        var fds: [max_wait]WindowsSocket.PollFd = undefined;
-        for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.handle, .events = WindowsSocket.poll_read, .revents = 0 };
-        if (WindowsSocket.WSAPoll(&fds, @intCast(sockets.len), timeout_ms) <= 0) return false;
-        for (fds[0..sockets.len], ready[0..sockets.len]) |fd, *r| r.* = fd.revents != 0;
-        return true;
-    }
-    var fds: [max_wait]std.posix.pollfd = undefined;
-    for (sockets, fds[0..sockets.len]) |s, *fd| fd.* = .{ .fd = s.fd(), .events = std.posix.POLL.IN, .revents = 0 };
-    const count = std.posix.poll(fds[0..sockets.len], timeout_ms) catch return false;
-    if (count == 0) return false;
-    for (fds[0..sockets.len], ready[0..sockets.len]) |fd, *r| r.* = fd.revents != 0;
-    return true;
+fn timeoutMs(wait_ns: ?u64) i32 {
+    const ns = wait_ns orelse return -1;
+    return @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(i32)));
 }
+
+/// epoll(7), so waiting costs the same with one socket or thousands, and an
+/// eventfd for wakeups that never touch the network.
+const EpollPoller = struct {
+    epoll: linux.fd_t,
+    event: linux.fd_t,
+
+    const linux = std.os.linux;
+    /// Tokens are endpoint addresses, so zero is free for the eventfd.
+    const wake_token = 0;
+
+    pub fn init(allocator: std.mem.Allocator) !EpollPoller {
+        _ = allocator;
+        const epoll = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+        if (linux.errno(epoll) != .SUCCESS) return error.SystemResources;
+        errdefer _ = linux.close(@intCast(epoll));
+        const event = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+        if (linux.errno(event) != .SUCCESS) return error.SystemResources;
+        var poller: EpollPoller = .{ .epoll = @intCast(epoll), .event = @intCast(event) };
+        errdefer _ = linux.close(poller.event);
+        try poller.register(poller.event, wake_token);
+        return poller;
+    }
+
+    pub fn deinit(p: *EpollPoller) void {
+        _ = linux.close(p.event);
+        _ = linux.close(p.epoll);
+    }
+
+    fn register(p: *EpollPoller, fd: linux.fd_t, token: usize) !void {
+        var ev: linux.epoll_event = .{ .events = linux.EPOLL.IN, .data = .{ .ptr = token } };
+        if (linux.errno(linux.epoll_ctl(p.epoll, linux.EPOLL.CTL_ADD, fd, &ev)) != .SUCCESS) return error.SystemResources;
+    }
+
+    pub fn add(p: *EpollPoller, socket: *Socket, token: usize) !void {
+        std.debug.assert(token != wake_token);
+        try p.register(socket.handle, token);
+    }
+
+    pub fn remove(p: *EpollPoller, socket: *Socket) void {
+        _ = linux.epoll_ctl(p.epoll, linux.EPOLL.CTL_DEL, socket.handle, null);
+    }
+
+    /// Fills `tokens` with readable sockets and returns how many; zero on
+    /// timeout or wakeup.
+    pub fn wait(p: *EpollPoller, wait_ns: ?u64, tokens: []usize) usize {
+        var events: [64]linux.epoll_event = undefined;
+        const limit: u32 = @intCast(@min(events.len, tokens.len));
+        const rc = linux.epoll_wait(p.epoll, &events, limit, timeoutMs(wait_ns));
+        if (linux.errno(rc) != .SUCCESS) return 0;
+        var count: usize = 0;
+        for (events[0..rc]) |ev| {
+            if (ev.data.ptr == wake_token) {
+                var value: u64 = undefined;
+                _ = linux.read(p.event, std.mem.asBytes(&value), @sizeOf(u64));
+                continue;
+            }
+            tokens[count] = ev.data.ptr;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Thread-safe.
+    pub fn wake(p: *EpollPoller, io: Io) void {
+        _ = io;
+        const one: u64 = 1;
+        _ = linux.write(p.event, std.mem.asBytes(&one), @sizeOf(u64));
+    }
+};
+
+/// poll(2) or WSAPoll over a list kept in step with registrations. Waking
+/// sends a datagram to the first socket's own address.
+const PollPoller = struct {
+    allocator: std.mem.Allocator,
+    fds: std.ArrayList(PollFd) = .empty,
+    tokens: std.ArrayList(usize) = .empty,
+    sockets: std.ArrayList(*Socket) = .empty,
+    /// The first socket added, written once before other threads can wake.
+    wake_target: ?*Socket = null,
+
+    const windows = builtin.os.tag == .windows;
+    const PollFd = if (windows) WindowsSocket.PollFd else std.posix.pollfd;
+
+    pub fn init(allocator: std.mem.Allocator) !PollPoller {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(p: *PollPoller) void {
+        p.fds.deinit(p.allocator);
+        p.tokens.deinit(p.allocator);
+        p.sockets.deinit(p.allocator);
+    }
+
+    pub fn add(p: *PollPoller, socket: *Socket, token: usize) !void {
+        try p.fds.ensureUnusedCapacity(p.allocator, 1);
+        try p.tokens.ensureUnusedCapacity(p.allocator, 1);
+        try p.sockets.ensureUnusedCapacity(p.allocator, 1);
+        p.fds.appendAssumeCapacity(if (windows)
+            .{ .fd = socket.handle, .events = WindowsSocket.poll_read, .revents = 0 }
+        else
+            .{ .fd = socket.fd(), .events = std.posix.POLL.IN, .revents = 0 });
+        p.tokens.appendAssumeCapacity(token);
+        p.sockets.appendAssumeCapacity(socket);
+        if (p.wake_target == null) p.wake_target = socket;
+    }
+
+    pub fn remove(p: *PollPoller, socket: *Socket) void {
+        const i = std.mem.indexOfScalar(*Socket, p.sockets.items, socket) orelse return;
+        _ = p.fds.swapRemove(i);
+        _ = p.tokens.swapRemove(i);
+        _ = p.sockets.swapRemove(i);
+    }
+
+    pub fn wait(p: *PollPoller, wait_ns: ?u64, tokens: []usize) usize {
+        const fds = p.fds.items;
+        const ready = if (windows)
+            WindowsSocket.WSAPoll(fds.ptr, @intCast(fds.len), timeoutMs(wait_ns))
+        else
+            std.posix.poll(fds, timeoutMs(wait_ns)) catch return 0;
+        if (ready <= 0) return 0;
+        var count: usize = 0;
+        for (fds, p.tokens.items) |fd, token| {
+            if (fd.revents == 0) continue;
+            if (count == tokens.len) break;
+            tokens[count] = token;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Thread-safe once the first socket is registered; it must stay open.
+    pub fn wake(p: *PollPoller, io: Io) void {
+        const socket = p.wake_target orelse return;
+        var self = socket.local;
+        const unspecified = switch (self) {
+            .ip4 => |ip| std.mem.allEqual(u8, &ip.bytes, 0),
+            .ip6 => |ip| std.mem.allEqual(u8, &ip.bytes, 0),
+        };
+        if (unspecified) {
+            const port = self.getPort();
+            self = if (self == .ip6) .{ .ip6 = .loopback(port) } else .{ .ip4 = .loopback(port) };
+        }
+        socket.send(io, &.{.{ .to = self, .data = &.{0xFF} }});
+    }
+};
 
 const PosixSocket = struct {
     socket: Io.net.Socket,
     local: IpAddress,
 
-    pub fn open(io: Io, address: IpAddress, dual_stack: bool) !PosixSocket {
-        const socket = try address.bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = if (dual_stack) false else null });
+    pub fn open(io: Io, address: IpAddress, options: Options) !PosixSocket {
+        if (options.reuse_port or options.connect != null) return error.Unsupported;
+        const socket = try address.bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = if (options.dual_stack) false else null });
         const size = std.mem.toBytes(@as(c_int, buffer_bytes));
         // Larger buffers are an optimization; the defaults still work.
         std.posix.setsockopt(socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &size) catch {};
@@ -120,12 +263,14 @@ const LinuxSocket = struct {
     const so_rcvbuf = 8;
     const ipproto_ipv6 = 41;
     const ipv6_v6only = 26;
+    const so_reuseport = 15;
+    const so_attach_reuseport_cbpf = 51;
     const msg_dontwait = 0x40;
     const msg_trunc = 0x20;
 
     const Storage = linux.sockaddr.storage;
 
-    pub fn open(io: Io, address: IpAddress, dual_stack: bool) !LinuxSocket {
+    pub fn open(io: Io, address: IpAddress, options: Options) !LinuxSocket {
         _ = io;
         const family: u32 = if (address == .ip6) linux.AF.INET6 else linux.AF.INET;
         const created = linux.socket(family, sock_dgram | sock_nonblock | sock_cloexec, 0);
@@ -133,10 +278,14 @@ const LinuxSocket = struct {
         const handle: linux.fd_t = @intCast(created);
         errdefer _ = linux.close(handle);
 
-        if (address == .ip6) setOption(handle, ipproto_ipv6, ipv6_v6only, @intFromBool(!dual_stack));
-        // Larger buffers are an optimization; the kernel caps them at rmem_max and wmem_max.
-        setOption(handle, sol_socket, so_rcvbuf, buffer_bytes);
-        setOption(handle, sol_socket, so_sndbuf, buffer_bytes);
+        if (address == .ip6) setOption(handle, ipproto_ipv6, ipv6_v6only, @intFromBool(!options.dual_stack));
+        if (options.reuse_port) setOption(handle, sol_socket, so_reuseport, 1);
+        // A connected socket carries one peer; the defaults suit it.
+        if (options.connect == null) {
+            // Larger buffers are an optimization; the kernel caps them at rmem_max and wmem_max.
+            setOption(handle, sol_socket, so_rcvbuf, buffer_bytes);
+            setOption(handle, sol_socket, so_sndbuf, buffer_bytes);
+        }
 
         var storage: Storage = undefined;
         const len = toSockaddr(address, &storage);
@@ -145,6 +294,11 @@ const LinuxSocket = struct {
             .ADDRINUSE => return error.AddressInUse,
             else => return error.SocketCreationFailed,
         }
+        if (options.connect) |remote| {
+            var peer: Storage = undefined;
+            const peer_len = toSockaddr(remote, &peer);
+            if (linux.errno(linux.connect(handle, @ptrCast(&peer), peer_len)) != .SUCCESS) return error.SocketCreationFailed;
+        }
         var name_len: linux.socklen_t = @sizeOf(Storage);
         if (linux.errno(linux.getsockname(handle, @ptrCast(&storage), &name_len)) != .SUCCESS) return error.SocketCreationFailed;
         return .{ .handle = handle, .local = fromSockaddr(&storage) };
@@ -152,6 +306,18 @@ const LinuxSocket = struct {
 
     fn setOption(handle: linux.fd_t, level: i32, name: u32, value: c_int) void {
         _ = linux.setsockopt(handle, level, name, std.mem.asBytes(&value), @sizeOf(c_int));
+    }
+
+    /// Makes the kernel hand each STUN message of this socket's reuseport
+    /// group to the socket at the index the message names: the first byte
+    /// of the transaction ID for responses, the first character of the
+    /// USERNAME for requests. Anything else, or an index of `shards` or
+    /// more, falls back to the kernel's flow hash.
+    pub fn steer(s: *LinuxSocket, shards: u8) !void {
+        const program = steeringProgram(shards);
+        const fprog: extern struct { len: u16, filter: [*]const Bpf } = .{ .len = program.len, .filter = &program };
+        const rc = linux.setsockopt(s.handle, sol_socket, so_attach_reuseport_cbpf, std.mem.asBytes(&fprog), @sizeOf(@TypeOf(fprog)));
+        if (linux.errno(rc) != .SUCCESS) return error.Unsupported;
     }
 
     pub fn close(s: *LinuxSocket, io: Io) void {
@@ -279,6 +445,105 @@ const LinuxSocket = struct {
     }
 };
 
+const Bpf = extern struct { code: u16, jt: u8, jf: u8, k: u32 };
+
+/// Attributes searched for USERNAME. Agents put it first or close to it.
+const steering_attributes = 6;
+const steering_length = 19 + 14 * steering_attributes;
+
+/// Classic BPF for `SO_ATTACH_REUSEPORT_CBPF`. Packet offsets are relative
+/// to the UDP payload; M[0] holds the offset of the attribute being looked at.
+fn steeringProgram(shards: u8) [steering_length]Bpf {
+    const ld = 0x00;
+    const ldx = 0x01;
+    const st = 0x02;
+    const alu = 0x04;
+    const jmp = 0x05;
+    const ret = 0x06;
+    const misc = 0x07;
+    const w = 0x00;
+    const h = 0x08;
+    const b = 0x10;
+    const abs = 0x20;
+    const ind = 0x40;
+    const mem = 0x60;
+    const len = 0x80;
+    const imm = 0x00;
+    const x = 0x08;
+    const add = 0x00;
+    const sub = 0x10;
+    const @"and" = 0x50;
+    const ja = 0x00;
+    const jeq = 0x10;
+    const jge = 0x30;
+    const jset = 0x40;
+    const tax = 0x00;
+    const ret_a = 0x10;
+
+    const found = 11 + 14 * steering_attributes;
+    const response = found + 4;
+    const fallback = response + 3;
+
+    var p: [steering_length]Bpf = undefined;
+    var i: usize = 0;
+    const Emit = struct {
+        fn op(program: *[steering_length]Bpf, at: *usize, code: u16, k: u32) void {
+            program[at.*] = .{ .code = code, .jt = 0, .jf = 0, .k = k };
+            at.* += 1;
+        }
+        fn jump(program: *[steering_length]Bpf, at: *usize, code: u16, k: u32, yes: usize, no: usize) void {
+            const next = at.* + 1;
+            program[at.*] = .{ .code = code, .jt = @intCast(yes - next), .jf = @intCast(no - next), .k = k };
+            at.* += 1;
+        }
+    };
+    const op = Emit.op;
+    const jump = Emit.jump;
+
+    op(&p, &i, ld | w | len, 0);
+    jump(&p, &i, jmp | jge, 20, i + 1, fallback);
+    op(&p, &i, ld | b | abs, 0);
+    // STUN starts with two zero bits (RFC 7983).
+    jump(&p, &i, jmp | jge, 4, fallback, i + 1);
+    op(&p, &i, ld | w | abs, 4);
+    jump(&p, &i, jmp | jeq, 0x2112A442, i + 1, fallback);
+    op(&p, &i, ld | h | abs, 0);
+    jump(&p, &i, jmp | jset, 0x0100, response, i + 1);
+    op(&p, &i, ld | imm, 20);
+    op(&p, &i, st, 0);
+    for (0..steering_attributes) |_| {
+        op(&p, &i, ld | mem, 0);
+        op(&p, &i, alu | add, 8);
+        op(&p, &i, misc | tax, 0);
+        op(&p, &i, ld | w | len, 0);
+        // The attribute header and a first value byte must be inside the packet.
+        jump(&p, &i, jmp | jge | x, 0, i + 1, fallback);
+        op(&p, &i, ldx | mem, 0);
+        op(&p, &i, ld | h | ind, 0);
+        jump(&p, &i, jmp | jeq, 0x0006, found, i + 1);
+        op(&p, &i, ld | h | ind, 2);
+        op(&p, &i, alu | add, 3);
+        op(&p, &i, alu | @"and", 0xFFFC);
+        op(&p, &i, alu | add, 4);
+        op(&p, &i, alu | add | x, 0);
+        op(&p, &i, st, 0);
+    }
+    op(&p, &i, jmp | ja, @intCast(fallback - (i + 1)));
+    std.debug.assert(i == found);
+    op(&p, &i, ld | b | ind, 4);
+    op(&p, &i, alu | sub, 'A');
+    jump(&p, &i, jmp | jge, shards, fallback, i + 1);
+    op(&p, &i, ret | ret_a, 0);
+    std.debug.assert(i == response);
+    op(&p, &i, ld | b | abs, 8);
+    jump(&p, &i, jmp | jge, shards, fallback, i + 1);
+    op(&p, &i, ret | ret_a, 0);
+    std.debug.assert(i == fallback);
+    op(&p, &i, ret, 0xFFFF_FFFF);
+    std.debug.assert(i == p.len);
+    return p;
+}
+
 const WindowsSocket = struct {
     handle: usize,
     local: IpAddress,
@@ -308,8 +573,10 @@ const WindowsSocket = struct {
 
     var started: std.atomic.Value(bool) = .init(false);
 
-    pub fn open(io: Io, address: IpAddress, dual_stack: bool) !WindowsSocket {
+    pub fn open(io: Io, address: IpAddress, options: Options) !WindowsSocket {
         _ = io;
+        if (options.reuse_port or options.connect != null) return error.Unsupported;
+        const dual_stack = options.dual_stack;
         if (!started.swap(true, .acq_rel)) {
             var data: [512]u8 = undefined;
             if (WSAStartup(0x0202, &data) != 0) return error.NetworkUnavailable;
@@ -358,9 +625,10 @@ const WindowsSocket = struct {
 
     pub fn receive(s: *WindowsSocket, io: Io, wait_ns: ?u64, out: []Incoming, buffer: []u8) error{Canceled}!usize {
         _ = io;
-        const timeout: c_int = if (wait_ns) |ns| @intCast(@min(std.math.divCeil(u64, ns, std.time.ns_per_ms) catch 0, std.math.maxInt(c_int))) else -1;
-        var fd: PollFd = .{ .fd = s.handle, .events = poll_read, .revents = 0 };
-        if (WSAPoll(@ptrCast(&fd), 1, timeout) <= 0) return 0;
+        if (wait_ns != 0) {
+            var fd: PollFd = .{ .fd = s.handle, .events = poll_read, .revents = 0 };
+            if (WSAPoll(@ptrCast(&fd), 1, timeoutMs(wait_ns)) <= 0) return 0;
+        }
 
         var count: usize = 0;
         var used: usize = 0;
@@ -416,9 +684,9 @@ test "loopback round trip" {
     var threaded: Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var a = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    var a = try Socket.open(io, .{ .ip4 = .loopback(0) }, .{});
     defer a.close(io);
-    var b = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    var b = try Socket.open(io, .{ .ip4 = .loopback(0) }, .{});
     defer b.close(io);
 
     a.send(io, &.{ .{ .to = b.local, .data = "one" }, .{ .to = b.local, .data = "two" } });
@@ -436,11 +704,11 @@ test "a batch reaches every destination" {
     var threaded: Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var a = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    var a = try Socket.open(io, .{ .ip4 = .loopback(0) }, .{});
     defer a.close(io);
-    var b = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    var b = try Socket.open(io, .{ .ip4 = .loopback(0) }, .{});
     defer b.close(io);
-    var c = try Socket.open(io, .{ .ip4 = .loopback(0) }, false);
+    var c = try Socket.open(io, .{ .ip4 = .loopback(0) }, .{});
     defer c.close(io);
 
     a.send(io, &.{ .{ .to = b.local, .data = "for b" }, .{ .to = c.local, .data = "for c" } });

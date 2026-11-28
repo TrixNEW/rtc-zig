@@ -65,6 +65,9 @@ pub const Config = struct {
     max_pairs: u16 = 64,
     consent_interval_ms: u32 = 5000,
     consent_timeout_ms: u32 = 30000,
+    /// Set by a sharded `Runtime`: the first ufrag character and the first
+    /// transaction ID byte name the shard, which the kernel steers by.
+    shard: ?u8 = null,
 };
 
 pub const Event = union(enum) {
@@ -214,8 +217,14 @@ pub const Agent = struct {
         var pwd: [24]u8 = undefined;
         for (&ufrag) |*c| c.* = alphabet[a.random.uintLessThan(u8, alphabet.len)];
         for (&pwd) |*c| c.* = alphabet[a.random.uintLessThan(u8, alphabet.len)];
+        if (a.config.shard) |shard| ufrag[0] = 'A' + shard;
         a.local_ufrag = .init(&ufrag);
         a.local_pwd = .init(&pwd);
+    }
+
+    fn newTransaction(a: *Agent, id: *stun.TransactionId) void {
+        a.random.bytes(id);
+        if (a.config.shard) |shard| id[0] = shard;
     }
 
     pub fn localUfrag(a: *const Agent) []const u8 {
@@ -369,7 +378,7 @@ pub const Agent = struct {
                 for (a.config.stun_servers) |server| {
                     if (net.isIp6(server) != base.ip6) continue;
                     var gather_entry: Gather = .{ .base = @intCast(i), .server = server, .transaction = undefined };
-                    a.random.bytes(&gather_entry.transaction);
+                    a.newTransaction(&gather_entry.transaction);
                     gather_entry.retransmit_at = now;
                     try a.gathers.append(a.allocator, gather_entry);
                 }
@@ -851,7 +860,7 @@ pub const Agent = struct {
     fn sendCheck(a: *Agent, now: u64, index: u16, outbox: *net.Outbox) !void {
         const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
         const pair = &a.pairs.items[index];
-        if (pair.attempts == 0) a.random.bytes(&pair.transaction);
+        if (pair.attempts == 0) a.newTransaction(&pair.transaction);
         pair.state = .in_progress;
         pair.role = a.role;
         pair.attempts += 1;
@@ -1007,7 +1016,7 @@ pub const Agent = struct {
         const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
         const p = a.pairs.items[a.selected.?];
         a.consent_transactions[1] = a.consent_transactions[0];
-        a.random.bytes(&a.consent_transactions[0]);
+        a.newTransaction(&a.consent_transactions[0]);
         try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, false, outbox);
     }
 

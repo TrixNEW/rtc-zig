@@ -245,3 +245,77 @@ test "ICE-lite peers are refused on the shared socket" {
     }, .{ .dedicated_socket = true });
     pair.a.destroyPeer(handle);
 }
+
+test "sharded runtimes share one port and keep each peer on its shard" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var seed: [32]u8 = undefined;
+    try io.randomSecure(&seed);
+    var csprng: std.Random.DefaultCsprng = .init(seed);
+    var certificate: rtc.Certificate = undefined;
+    try certificate.generate(csprng.random());
+    defer certificate.deinit();
+
+    const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
+    var shards: [4]rtc.Runtime = undefined;
+    try rtc.Runtime.initShards(&shards, testing.allocator, io, .{ .bind = loopback });
+    defer for (&shards) |*shard| shard.deinit();
+    for (shards[1..]) |*shard| try testing.expectEqual(shards[0].localAddress().getPort(), shard.localAddress().getPort());
+    var clients: rtc.Runtime = undefined;
+    try clients.init(testing.allocator, io, .{ .bind = loopback });
+    defer clients.deinit();
+
+    const count = 12;
+    var offerers: [count]rtc.Runtime.Handle = undefined;
+    var answerers: [count]rtc.Runtime.Handle = undefined;
+    var channels: [count]rtc.Peer.Channel = undefined;
+    for (0..count) |i| {
+        const server = &shards[i % shards.len];
+        offerers[i] = try clients.createPeer(.{ .certificate = &certificate, .seed = undefined }, .{ .dedicated_socket = true });
+        answerers[i] = try server.createPeer(.{ .certificate = &certificate, .seed = undefined }, .{});
+        const a = clients.peer(offerers[i]).?;
+        const b = server.peer(answerers[i]).?;
+        channels[i] = try a.createChannel(.{ .label = "ReliableDataChannel" });
+        var offer_buffer: [4096]u8 = undefined;
+        var offer: std.Io.Writer = .fixed(&offer_buffer);
+        try a.createOffer(clients.now(), &offer);
+        try b.setRemoteDescription(server.now(), .offer, offer.buffered());
+        var answer_buffer: [4096]u8 = undefined;
+        var answer: std.Io.Writer = .fixed(&answer_buffer);
+        try b.createAnswer(server.now(), &answer);
+        try a.setRemoteDescription(clients.now(), .answer, answer.buffered());
+    }
+
+    // Each shard echoes what it receives; every offerer sends once connected.
+    var echoed: usize = 0;
+    var sent: [count]bool = @splat(false);
+    const start = clients.now();
+    while (echoed < count and clients.now() - start < 20 * std.time.ns_per_s) {
+        try clients.poll(std.time.ns_per_ms);
+        while (clients.pollEvent()) |e| switch (e.event) {
+            .message => |m| {
+                try testing.expectEqualStrings("ping", m.data);
+                echoed += 1;
+            },
+            .closed => return error.ConnectionFailed,
+            else => {},
+        };
+        for (&shards) |*shard| {
+            try shard.poll(0);
+            while (shard.pollEvent()) |e| switch (e.event) {
+                .message => |m| try shard.peer(e.peer).?.send(m.channel, m.data, m.binary),
+                .closed => return error.ConnectionFailed,
+                else => {},
+            };
+        }
+        for (0..count) |i| {
+            const a = clients.peer(offerers[i]).?;
+            if (sent[i] or a.getState() != .connected) continue;
+            a.send(channels[i], "ping", false) catch continue;
+            sent[i] = true;
+        }
+    }
+    try testing.expectEqual(@as(usize, count), echoed);
+}

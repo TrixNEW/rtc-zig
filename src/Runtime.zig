@@ -12,8 +12,13 @@
 //! address.
 //!
 //! Threading: a runtime and its peers belong to the thread that calls `poll`.
-//! Only `wake` may be called from other threads. For more cores, run one
-//! runtime per thread.
+//! Only `wake` may be called from other threads.
+//!
+//! For more cores on Linux, `initShards` sets up one runtime per thread on
+//! a single shared port. The kernel steers each STUN message to the shard
+//! named in it (our ufrag or transaction ID), and once a peer's path is
+//! verified it gets a socket connected to the remote, so the kernel delivers
+//! the rest of that peer's traffic straight to its own shard.
 //!
 //! Typical loop:
 //!
@@ -25,6 +30,7 @@
 const Runtime = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Peer = @import("Peer.zig");
 const net = @import("net.zig");
 const stun = @import("stun.zig");
@@ -43,6 +49,16 @@ pub const Config = struct {
     /// peer then advertises as its server-reflexive candidate.
     stun_servers: []const IpAddress = &.{},
     max_peers: u32 = 10_000,
+    /// Set by `initShards`.
+    shard: ?Shard = null,
+};
+
+pub const Shard = struct {
+    index: u8,
+    count: u8,
+
+    /// The steering program addresses shards by one ufrag character.
+    pub const max = 26;
 };
 
 pub const Handle = packed struct(u64) {
@@ -65,9 +81,11 @@ const max_relays_per_peer = 4;
 
 const Endpoint = struct {
     socket: udp.Socket,
-    /// Slot owning this relay socket; null for the shared socket.
+    /// Slot owning this dedicated, relay, or connected socket; null for the shared socket.
     owner: ?u32,
     id: net.Socket,
+    /// For a connected socket, the remote it is connected to, in wire form.
+    remote: ?IpAddress = null,
     incoming: [batch_size]udp.Incoming = undefined,
     data: [batch_size * net.max_datagram]u8 = undefined,
 };
@@ -98,6 +116,11 @@ const Slot = struct {
     routes: std.ArrayList(RouteKey) = .empty,
     dedicated: ?*Endpoint = null,
     relays: [max_relays_per_peer]?*Endpoint = @splat(null),
+    /// Sharded runtimes only: bound to the shared port and connected to the
+    /// selected remote.
+    connected: ?*Endpoint = null,
+    /// A remote a connected socket could not be opened for; not retried.
+    unconnectable: ?IpAddress = null,
 };
 
 pub const PeerOptions = struct {
@@ -132,10 +155,7 @@ ufrags: std.AutoHashMapUnmanaged([8]u8, u32) = .empty,
 /// right peer before the address is a verified route.
 transactions: std.AutoHashMapUnmanaged(stun.TransactionId, u32) = .empty,
 transaction_order: std.Deque(stun.TransactionId) = .empty,
-/// Dedicated and relay sockets, waited on alongside the shared one.
-extra: std.ArrayList(*Endpoint) = .empty,
-ready: std.ArrayList(bool) = .empty,
-wait_sockets: std.ArrayList(*udp.Socket) = .empty,
+poller: udp.Poller,
 timers: std.PriorityQueue(Timer, void, Timer.order) = .empty,
 
 dirty: std.ArrayList(u32) = .empty,
@@ -157,16 +177,22 @@ outgoing_count: usize = 0,
 
 pub fn init(rt: *Runtime, allocator: Allocator, io: Io, config: Config) !void {
     const dual_stack = config.bind == .ip6;
+    if (config.shard) |shard| {
+        if (shard.count == 0 or shard.count > Shard.max or shard.index >= shard.count) return error.InvalidShard;
+    }
     const shared = try allocator.create(Endpoint);
     errdefer allocator.destroy(shared);
     shared.* = .{
-        .socket = try .open(io, config.bind, dual_stack),
+        .socket = try .open(io, config.bind, .{ .dual_stack = dual_stack, .reuse_port = config.shard != null }),
         .owner = null,
         .id = if (dual_stack) net.host_ip6 else net.host_ip4,
     };
     errdefer shared.socket.close(io);
+    var poller: udp.Poller = try .init(allocator);
+    errdefer poller.deinit();
+    try poller.add(&shared.socket, @intFromPtr(shared));
 
-    rt.* = .{ .allocator = allocator, .io = io, .config = config, .shared = shared, .dual_stack = dual_stack };
+    rt.* = .{ .allocator = allocator, .io = io, .config = config, .shared = shared, .dual_stack = dual_stack, .poller = poller };
     errdefer rt.host_addresses.deinit(allocator);
 
     const port = rt.localAddress().getPort();
@@ -184,20 +210,34 @@ pub fn init(rt: *Runtime, allocator: Allocator, io: Io, config: Config) !void {
     if (config.stun_servers.len > 0) rt.reflexive = rt.discoverReflexive() catch null;
 }
 
+/// Initializes `shards.len` runtimes that share one UDP port, one for each
+/// thread that will poll them. Linux only. All of them must be initialized,
+/// as this does, before any is polled: the kernel numbers the sockets of a
+/// reuseport group by when they join, and the steering relies on it.
+pub fn initShards(shards: []Runtime, allocator: Allocator, io: Io, config: Config) !void {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    if (shards.len == 0 or shards.len > Shard.max) return error.InvalidShard;
+    var done: usize = 0;
+    errdefer for (shards[0..done]) |*rt| rt.deinit();
+    for (shards, 0..) |*rt, i| {
+        var shard_config = config;
+        shard_config.shard = .{ .index = @intCast(i), .count = @intCast(shards.len) };
+        if (i > 0) shard_config.bind.setPort(shards[0].shared.socket.local.getPort());
+        try rt.init(allocator, io, shard_config);
+        done += 1;
+    }
+    if (builtin.os.tag == .linux) try shards[0].shared.socket.steer(@intCast(shards.len));
+}
+
 pub fn deinit(rt: *Runtime) void {
     for (rt.slots.items) |*slot| {
         if (slot.peer) |p| p.destroy();
         slot.routes.deinit(rt.allocator);
+        rt.releaseEndpoints(slot);
     }
-    for (rt.extra.items) |endpoint| {
-        endpoint.socket.close(rt.io);
-        rt.allocator.destroy(endpoint);
-    }
-    rt.extra.deinit(rt.allocator);
-    rt.ready.deinit(rt.allocator);
-    rt.wait_sockets.deinit(rt.allocator);
     rt.shared.socket.close(rt.io);
     rt.allocator.destroy(rt.shared);
+    rt.poller.deinit();
     rt.slots.deinit(rt.allocator);
     rt.free.deinit(rt.allocator);
     rt.routes.deinit(rt.allocator);
@@ -236,6 +276,7 @@ fn discoverReflexive(rt: *Runtime) !IpAddress {
     var request: [64]u8 = undefined;
     var transaction: stun.TransactionId = undefined;
     try rt.io.randomSecure(&transaction);
+    if (rt.config.shard) |shard| transaction[0] = shard.index;
     var b = try stun.Builder.init(&request, .binding, .request, &transaction);
     try b.addFingerprint();
     const message = b.finish();
@@ -278,6 +319,7 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
     if (config.ice.lite and !options.dedicated_socket) return error.IceLiteNeedsDedicatedSocket;
     var peer_config = config;
     try rt.io.randomSecure(&peer_config.seed);
+    peer_config.ice.shard = if (rt.config.shard) |shard| shard.index else null;
 
     const p = try Peer.create(rt.allocator, peer_config);
     errdefer p.destroy();
@@ -287,7 +329,7 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
     if (options.dedicated_socket) {
         var bind = rt.config.bind;
         bind.setPort(0);
-        dedicated = try rt.addEndpoint(bind, rt.dual_stack, 0, rt.shared.id);
+        dedicated = try rt.addEndpoint(bind, .{ .dual_stack = rt.dual_stack }, 0, rt.shared.id);
     }
     const port = (if (dedicated) |e| e.socket.local else rt.shared.socket.local).getPort();
     for (rt.host_addresses.items) |host| {
@@ -347,12 +389,7 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     rt.forgetUfrag(handle.index, slot.ufrag);
     if (slot.previous_ufrag) |previous| rt.forgetUfrag(handle.index, previous);
     slot.previous_ufrag = null;
-    for (&slot.relays) |*relay| {
-        if (relay.*) |endpoint| rt.removeEndpoint(endpoint);
-        relay.* = null;
-    }
-    if (slot.dedicated) |endpoint| rt.removeEndpoint(endpoint);
-    slot.dedicated = null;
+    rt.releaseEndpoints(slot);
     p.destroy();
     slot.peer = null;
     slot.timer_at = null;
@@ -362,14 +399,21 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     rt.live -= 1;
 }
 
+fn releaseEndpoints(rt: *Runtime, slot: *Slot) void {
+    for (&slot.relays) |*relay| {
+        if (relay.*) |endpoint| rt.removeEndpoint(endpoint);
+        relay.* = null;
+    }
+    if (slot.dedicated) |endpoint| rt.removeEndpoint(endpoint);
+    slot.dedicated = null;
+    if (slot.connected) |endpoint| rt.removeEndpoint(endpoint);
+    slot.connected = null;
+    slot.unconnectable = null;
+}
+
 /// Wakes a `poll` blocked in another thread. Thread-safe.
 pub fn wake(rt: *Runtime) void {
-    var self = rt.shared.socket.local;
-    if (isUnspecified(self)) {
-        const port = self.getPort();
-        self = if (self == .ip6) .{ .ip6 = .loopback(port) } else .{ .ip4 = .loopback(port) };
-    }
-    rt.shared.socket.send(rt.io, &.{.{ .to = self, .data = &.{0xFF} }});
+    rt.poller.wake(rt.io);
 }
 
 /// Sends pending output, waits up to `timeout_ns` (or until the next timer)
@@ -389,23 +433,10 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
     if (rt.timer_retry) deadline = @min(deadline orelse std.math.maxInt(u64), current + 10 * std.time.ns_per_ms);
 
     const wait: ?u64 = if (deadline) |d| d -| current else null;
-    if (rt.extra.items.len == 0) {
-        try rt.receiveFrom(rt.shared, wait);
-    } else {
-        const sockets = &rt.wait_sockets;
-        sockets.clearRetainingCapacity();
-        try sockets.ensureTotalCapacity(rt.allocator, 1 + rt.extra.items.len);
-        sockets.appendAssumeCapacity(&rt.shared.socket);
-        for (rt.extra.items) |e| sockets.appendAssumeCapacity(&e.socket);
-        try rt.ready.resize(rt.allocator, sockets.items.len);
-        if (udp.wait(sockets.items, wait, rt.ready.items)) {
-            if (rt.ready.items[0]) try rt.receiveFrom(rt.shared, 0);
-            // Routing never removes endpoints, so `extra` still lines up with `sockets`.
-            for (rt.extra.items, rt.ready.items[1..]) |endpoint, ready| {
-                if (ready) try rt.receiveFrom(endpoint, 0);
-            }
-        }
-    }
+    var ready: [64]usize = undefined;
+    const count = rt.poller.wait(wait, &ready);
+    // Endpoints are only removed while flushing, so every token is still live.
+    for (ready[0..count]) |token| try rt.receiveFrom(@ptrFromInt(token), 0);
 
     current = rt.now();
     rt.fireTimers(current);
@@ -433,7 +464,9 @@ fn receiveFrom(rt: *Runtime, e: *Endpoint, wait_ns: ?u64) !void {
 
 fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: []const u8) void {
     if (data.len == 0) return;
-    if (e.owner) |index| {
+    // A connected socket can still hold datagrams queued before it connected.
+    const owned = if (e.remote) |remote| remote.eql(&wire_from) else true;
+    if (e.owner) |index| if (owned) {
         const p = rt.slots.items[index].peer orelse return;
         if (e.id >= net.first_relay) {
             p.handleReceive(current, e.id, wire_from, data);
@@ -443,7 +476,7 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
         }
         p.markDirty();
         return;
-    }
+    };
 
     const from = rt.fromWire(wire_from);
     const socket = if (from == .ip6) net.host_ip6 else net.host_ip4;
@@ -577,6 +610,7 @@ fn flushPeer(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
     const slot = &rt.slots.items[index];
     p.clearDirty();
     rt.trackUfrag(index, p);
+    if (rt.config.shard != null) rt.trackConnected(index, p);
     rt.drainTransmits(current, index, p);
     rt.schedule(index, p);
     if (!slot.has_events) {
@@ -586,6 +620,37 @@ fn flushPeer(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
         };
         slot.has_events = true;
     }
+}
+
+/// Keeps a sharded peer's connected socket on its selected, verified path on
+/// the shared port, and closes it once the peer has ended so a new peer for
+/// the same remote is not shadowed by it.
+fn trackConnected(rt: *Runtime, index: u32, p: *Peer) void {
+    const slot = &rt.slots.items[index];
+    const wanted: ?IpAddress = blk: {
+        if (p.getState() == .closed or p.getState() == .failed) break :blk null;
+        const path = p.agent.selectedPath() orelse break :blk null;
+        if (path.relay != null or path.socket >= net.first_relay or slot.dedicated != null) break :blk null;
+        if (!p.agent.isVerified(path.socket, null, path.remote)) break :blk null;
+        break :blk rt.toWire(path.remote);
+    };
+    if (slot.connected) |endpoint| {
+        if (wanted) |remote| if (endpoint.remote.?.eql(&remote)) return;
+        rt.removeEndpoint(endpoint);
+        slot.connected = null;
+    }
+    const remote = wanted orelse return;
+    if (slot.unconnectable) |failed| if (failed.eql(&remote)) return;
+    slot.connected = rt.addEndpoint(rt.shared.socket.local, .{
+        .dual_stack = rt.dual_stack,
+        .reuse_port = true,
+        .connect = remote,
+    }, index, rt.shared.id) catch {
+        // The peer still works when its traffic happens to hash to this shard.
+        slot.unconnectable = remote;
+        return;
+    };
+    slot.connected.?.remote = remote;
 }
 
 fn drainTransmits(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
@@ -623,27 +688,23 @@ fn relayEndpoint(rt: *Runtime, index: u32, socket: net.Socket, server: IpAddress
     if (slot.relays[which]) |endpoint| return endpoint;
 
     const any: IpAddress = if (server == .ip6) .{ .ip6 = .unspecified(0) } else .{ .ip4 = .unspecified(0) };
-    const endpoint = try rt.addEndpoint(any, false, index, socket);
+    const endpoint = try rt.addEndpoint(any, .{}, index, socket);
     slot.relays[which] = endpoint;
     return endpoint;
 }
 
-fn addEndpoint(rt: *Runtime, bind: IpAddress, dual_stack: bool, owner: u32, id: net.Socket) !*Endpoint {
-    if (rt.extra.items.len + 1 >= udp.max_wait) return error.TooManySockets;
-    try rt.extra.ensureUnusedCapacity(rt.allocator, 1);
+fn addEndpoint(rt: *Runtime, bind: IpAddress, options: udp.Options, owner: u32, id: net.Socket) !*Endpoint {
     const endpoint = try rt.allocator.create(Endpoint);
     errdefer rt.allocator.destroy(endpoint);
-    endpoint.* = .{ .socket = try .open(rt.io, bind, dual_stack), .owner = owner, .id = id };
-    rt.extra.appendAssumeCapacity(endpoint);
+    endpoint.* = .{ .socket = try .open(rt.io, bind, options), .owner = owner, .id = id };
+    errdefer endpoint.socket.close(rt.io);
+    try rt.poller.add(&endpoint.socket, @intFromPtr(endpoint));
     return endpoint;
 }
 
 fn removeEndpoint(rt: *Runtime, endpoint: *Endpoint) void {
     if (rt.outgoing_endpoint == endpoint) rt.sendOutgoing();
-    for (rt.extra.items, 0..) |e, i| if (e == endpoint) {
-        _ = rt.extra.orderedRemove(i);
-        break;
-    };
+    rt.poller.remove(&endpoint.socket);
     endpoint.socket.close(rt.io);
     rt.allocator.destroy(endpoint);
 }
