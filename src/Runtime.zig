@@ -133,6 +133,7 @@ transaction_order: std.Deque(stun.TransactionId) = .empty,
 /// Dedicated and relay sockets, waited on alongside the shared one.
 extra: std.ArrayList(*Endpoint) = .empty,
 ready: std.ArrayList(bool) = .empty,
+wait_sockets: std.ArrayList(*udp.Socket) = .empty,
 timers: std.PriorityQueue(Timer, void, Timer.order) = .empty,
 
 dirty: std.ArrayList(u32) = .empty,
@@ -185,6 +186,7 @@ pub fn deinit(rt: *Runtime) void {
     }
     rt.extra.deinit(rt.allocator);
     rt.ready.deinit(rt.allocator);
+    rt.wait_sockets.deinit(rt.allocator);
     rt.shared.socket.close(rt.io);
     rt.allocator.destroy(rt.shared);
     rt.slots.deinit(rt.allocator);
@@ -369,8 +371,8 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
     if (rt.extra.items.len == 0) {
         try rt.receiveFrom(rt.shared, wait);
     } else {
-        var sockets: std.ArrayList(*udp.Socket) = .empty;
-        defer sockets.deinit(rt.allocator);
+        const sockets = &rt.wait_sockets;
+        sockets.clearRetainingCapacity();
         try sockets.ensureTotalCapacity(rt.allocator, 1 + rt.extra.items.len);
         sockets.appendAssumeCapacity(&rt.shared.socket);
         for (rt.extra.items) |e| sockets.appendAssumeCapacity(&e.socket);

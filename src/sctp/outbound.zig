@@ -133,9 +133,10 @@ pub const Sender = struct {
         s.low_events.deinit(s.allocator);
     }
 
+    /// A message and its payload share one allocation.
     fn destroy(s: *Sender, m: *Message) void {
-        s.allocator.free(m.data);
-        s.allocator.destroy(m);
+        const block: [*]align(@alignOf(Message)) u8 = @ptrCast(m);
+        s.allocator.free(block[0 .. @sizeOf(Message) + m.data.len]);
     }
 
     /// Drops one chunk's reference, freeing the message with its last chunk.
@@ -166,10 +167,12 @@ pub const Sender = struct {
         const st = entry.value_ptr;
         try st.queue.ensureUnusedCapacity(s.allocator, 1);
 
-        const m = try s.allocator.create(Message);
-        errdefer s.allocator.destroy(m);
+        const block = try s.allocator.alignedAlloc(u8, .of(Message), @sizeOf(Message) + data.len);
+        const m: *Message = @ptrCast(block.ptr);
+        const payload = block[@sizeOf(Message)..];
+        @memcpy(payload, data);
         m.* = .{
-            .data = try s.allocator.dupe(u8, data),
+            .data = payload,
             .stream = id,
             .ppid = ppid,
             .options = options,
@@ -294,7 +297,9 @@ pub const Sender = struct {
             const room = @min(space & ~@as(usize, 3), s.maxChunkPayload());
             if (room == 0) break;
             const len: u16 = @intCast(@min(remaining, room));
-            if (len < remaining and room < 64 and !w.isEmpty()) break;
+            // Splitting a message that would fit a packet of its own only adds a
+            // chunk header and a reassembly on the other side, so it waits instead.
+            if (len < remaining and !w.isEmpty() and (remaining <= s.maxChunkPayload() or room < 64)) break;
 
             s.outstanding.ensureUnusedCapacity(s.allocator, 1) catch break;
             const flags: chunk.DataFlags = .{

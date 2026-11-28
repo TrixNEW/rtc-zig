@@ -129,7 +129,8 @@ fn dtlsRecords(io: Io) !void {
 /// Bulk transfer between two associations in memory: SCTP cost without crypto or I/O.
 fn sctpTransfer(io: Io) !void {
     var prng = std.Random.DefaultPrng.init(2);
-    const gpa = std.heap.smp_allocator;
+    var failing: std.testing.FailingAllocator = .init(std.heap.smp_allocator, .{});
+    const gpa = failing.allocator();
     var a: rtc.SctpAssociation = undefined;
     var b: rtc.SctpAssociation = undefined;
     a.init(gpa, prng.random(), .{}, 1160);
@@ -165,6 +166,7 @@ fn sctpTransfer(io: Io) !void {
     var sent: usize = 0;
     var delivered: usize = 0;
     var packets: usize = 0;
+    const allocations_before = failing.allocations;
     const start = now(io);
     while (delivered < n) {
         while (sent < n) : (sent += 1) a.send(1, 53, &message, .{}) catch break;
@@ -179,5 +181,7 @@ fn sctpTransfer(io: Io) !void {
         b.handleTimeout(t);
     }
     const elapsed = now(io) - start;
-    report("sctp_message_1024", @as(f64, @floatFromInt(elapsed)) / n, "packets_per_message", @as(f64, @floatFromInt(packets)) / n);
+    std.mem.doNotOptimizeAway(packets);
+    const allocations: f64 = @floatFromInt(failing.allocations - allocations_before);
+    report("sctp_message_1024", @as(f64, @floatFromInt(elapsed)) / n, "allocations_per_message", allocations / n);
 }

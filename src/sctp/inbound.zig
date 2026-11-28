@@ -68,7 +68,20 @@ pub const Receiver = struct {
     deferred_streams: std.ArrayList(u16) = .empty,
     deferred_chunks: std.ArrayList(Fragment) = .empty,
 
+    /// A message whose fragments are arriving in TSN order with nothing
+    /// missing, joined in one reused buffer instead of a copy per fragment.
+    assembly: std.ArrayList(u8) = .empty,
+    assembling: ?Assembly = null,
+
     const Ready = struct { stream: u16, ppid: u32, offset: usize, len: usize };
+
+    const Assembly = struct {
+        stream: u16,
+        ssn: u16,
+        ppid: u32,
+        unordered: bool,
+        last_tsn: u32,
+    };
 
     pub fn init(allocator: Allocator, peer_initial_tsn: u32, limit: usize) Receiver {
         return .{ .allocator = allocator, .cumulative_tsn = peer_initial_tsn -% 1, .limit = limit };
@@ -88,6 +101,7 @@ pub const Receiver = struct {
         r.ranges.deinit(r.allocator);
         r.ready.deinit(r.allocator);
         r.ready_bytes.deinit(r.allocator);
+        r.assembly.deinit(r.allocator);
     }
 
     /// Advertised receive window.
@@ -212,6 +226,8 @@ pub const Receiver = struct {
             return r.ordered(data.stream, data.ssn, data.ppid, &.{data.payload});
         }
 
+        if (try r.assemble(data)) return;
+
         const copy = try r.allocator.dupe(u8, data.payload);
         errdefer r.allocator.free(copy);
         var index: usize = 0;
@@ -226,6 +242,72 @@ pub const Receiver = struct {
         });
         r.held += copy.len;
         try r.reassemble(index);
+    }
+
+    /// Takes a fragment into the in-order assembly when it continues or starts
+    /// one. Returns false when the general fragment store must handle it.
+    fn assemble(r: *Receiver, data: chunk.Data) Allocator.Error!bool {
+        if (r.assembling) |*a| {
+            const continues = data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream and
+                data.flags.unordered == a.unordered and (a.unordered or data.ssn == a.ssn);
+            if (!continues) {
+                try r.spillAssembly();
+                return false;
+            }
+            try r.assembly.appendSlice(r.allocator, data.payload);
+            r.held += data.payload.len;
+            a.last_tsn = data.tsn;
+            if (data.flags.end) try r.finishAssembly();
+            return true;
+        }
+
+        // Everything up to this TSN is in and nothing beyond it, so no stored
+        // fragment can belong to this message.
+        const in_order = data.tsn == r.cumulative_tsn and r.ranges.items.len == 0 and r.fragments.items.len == 0;
+        if (!data.flags.begin or !in_order) return false;
+        r.assembly.clearRetainingCapacity();
+        try r.assembly.appendSlice(r.allocator, data.payload);
+        r.held += data.payload.len;
+        r.assembling = .{
+            .stream = data.stream,
+            .ssn = data.ssn,
+            .ppid = data.ppid,
+            .unordered = data.flags.unordered,
+            .last_tsn = data.tsn,
+        };
+        return true;
+    }
+
+    fn finishAssembly(r: *Receiver) Allocator.Error!void {
+        const a = r.assembling.?;
+        r.assembling = null;
+        r.held -= r.assembly.items.len;
+        if (a.unordered) {
+            try r.deliver(a.stream, a.ppid, &.{r.assembly.items});
+        } else {
+            try r.ordered(a.stream, a.ssn, a.ppid, &.{r.assembly.items});
+        }
+        r.assembly.clearRetainingCapacity();
+    }
+
+    /// Moves a partial assembly into the fragment store as one fragment that
+    /// begins the message and ends at its last TSN, so later pieces still link up.
+    fn spillAssembly(r: *Receiver) Allocator.Error!void {
+        const a = r.assembling orelse return;
+        const copy = try r.allocator.dupe(u8, r.assembly.items);
+        errdefer r.allocator.free(copy);
+        var index: usize = 0;
+        while (index < r.fragments.items.len and before(r.fragments.items[index].tsn, a.last_tsn)) index += 1;
+        try r.fragments.insert(r.allocator, index, .{
+            .tsn = a.last_tsn,
+            .stream = a.stream,
+            .ssn = a.ssn,
+            .ppid = a.ppid,
+            .flags = .{ .begin = true, .unordered = a.unordered },
+            .data = copy,
+        });
+        r.assembling = null;
+        r.assembly.clearRetainingCapacity();
     }
 
     /// Completes the message around fragment `index` if every piece is present.
@@ -352,6 +434,11 @@ pub const Receiver = struct {
         var end: usize = 0;
         while (end < r.fragments.items.len and atOrBefore(r.fragments.items[end].tsn, new_cum)) end += 1;
         r.removeFragments(0, end);
+        if (r.assembling) |a| if (atOrBefore(a.last_tsn, new_cum)) {
+            r.held -= r.assembly.items.len;
+            r.assembly.clearRetainingCapacity();
+            r.assembling = null;
+        };
 
         for (0..f.streams.len / 4) |i| {
             const e = f.entry(i);
@@ -545,4 +632,28 @@ test "deferred reset replays data for the new stream" {
     try testing.expectEqualStrings("old0", r.pollDelivery().?.data);
     try testing.expectEqualStrings("old1", r.pollDelivery().?.data);
     try testing.expectEqualStrings("new0", r.pollDelivery().?.data);
+}
+
+test "in-order fragments assemble without per-fragment copies" {
+    var r = Receiver.init(testing.allocator, 50, 1 << 20);
+    defer r.deinit();
+    _ = try r.receive(dataChunk(50, 0, .{ .begin = true }, "ab"));
+    _ = try r.receive(dataChunk(51, 0, .{}, "cd"));
+    try testing.expectEqual(@as(usize, 0), r.fragments.items.len);
+    _ = try r.receive(dataChunk(52, 0, .{ .end = true }, "ef"));
+    try testing.expectEqualStrings("abcdef", r.pollDelivery().?.data);
+    try testing.expectEqual(@as(usize, 0), r.held);
+}
+
+test "an interrupted assembly still completes after a gap" {
+    var r = Receiver.init(testing.allocator, 50, 1 << 20);
+    defer r.deinit();
+    _ = try r.receive(dataChunk(50, 0, .{ .begin = true }, "ab"));
+    _ = try r.receive(dataChunk(51, 0, .{}, "cd"));
+    // TSN 52 is lost for now; 53 arrives first.
+    _ = try r.receive(dataChunk(53, 0, .{ .end = true }, "gh"));
+    try testing.expect(r.pollDelivery() == null);
+    _ = try r.receive(dataChunk(52, 0, .{}, "ef"));
+    try testing.expectEqualStrings("abcdefgh", r.pollDelivery().?.data);
+    try testing.expectEqual(@as(usize, 0), r.held);
 }

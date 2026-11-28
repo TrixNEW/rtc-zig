@@ -5,6 +5,8 @@
 //	pion-bench rtt <round trips>
 //	pion-bench throughput <message size> <seconds> [reliable|unreliable]
 //	pion-bench connect <connections>
+//go:build linux
+
 package main
 
 import (
