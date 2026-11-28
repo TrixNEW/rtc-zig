@@ -434,3 +434,95 @@ test "many seeds, mixed reliability, harsh link" {
         try testing.expectEqual(@as(usize, 0), sim.a.association.sender.?.held);
     }
 }
+
+/// Feeds `e` one packet from its peer, carrying what `build` writes.
+fn inject(e: *Endpoint, build: *const fn (*chunk.Writer, *Association) void) !void {
+    var buffer: [256]u8 = undefined;
+    var w: chunk.Writer = .init(&buffer, .{ .source_port = 5000, .destination_port = 5000, .verification_tag = e.association.local_tag });
+    build(&w, &e.association);
+    try e.association.handlePacket(e.association.now, w.finish());
+}
+
+/// A whole message on stream 1, `offset` TSNs past the cumulative ack.
+fn injectData(comptime offset: u32, comptime ssn: u16, comptime text: []const u8) *const fn (*chunk.Writer, *Association) void {
+    return struct {
+        fn f(w: *chunk.Writer, a: *Association) void {
+            const v = w.chunk(.data, 3, 12 + text.len).?;
+            std.mem.writeInt(u32, v[0..4], a.receiver.?.cumulative_tsn +% offset, .big);
+            std.mem.writeInt(u16, v[4..6], 1, .big);
+            std.mem.writeInt(u16, v[6..8], ssn, .big);
+            std.mem.writeInt(u32, v[8..12], 53, .big);
+            @memcpy(v[12..], text);
+        }
+    }.f;
+}
+
+test "DATA before the handshake completes is ignored" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var a: Association = undefined;
+    a.init(testing.allocator, prng.random(), .{}, mtu);
+    defer a.deinit();
+    a.connect(0);
+    var buffer: [128]u8 = undefined;
+    var w: chunk.Writer = .init(&buffer, .{ .source_port = 5000, .destination_port = 5000, .verification_tag = a.local_tag });
+    @memset(w.chunk(.data, 3, 13).?, 0);
+    try a.handlePacket(1, w.finish());
+    try testing.expect(a.receiver == null);
+}
+
+test "a deferred reset delivers every replayed message" {
+    var sim: Sim = undefined;
+    sim.init(1, .{}, .{});
+    defer sim.deinit();
+    try sim.connect();
+    const b = &sim.b;
+    // The peer resets stream 1 once TSN cum+1 arrives, then sends the new
+    // incarnation's first message before that last old one.
+    try inject(b, struct {
+        fn f(w: *chunk.Writer, a: *Association) void {
+            const v = w.chunk(.reconfig, 0, 20).?;
+            std.mem.writeInt(u16, v[0..2], 13, .big);
+            std.mem.writeInt(u16, v[2..4], 18, .big);
+            std.mem.writeInt(u32, v[4..8], a.peer_request_seq, .big);
+            std.mem.writeInt(u32, v[8..12], 0, .big);
+            std.mem.writeInt(u32, v[12..16], a.receiver.?.cumulative_tsn +% 1, .big);
+            std.mem.writeInt(u16, v[16..18], 1, .big);
+            v[18] = 0;
+            v[19] = 0;
+        }
+    }.f);
+    try inject(b, injectData(2, 0, "new0"));
+    try b.drain();
+    try inject(b, injectData(1, 0, "old"));
+    try b.drain();
+    try inject(b, injectData(1, 1, "new1"));
+    try b.drain();
+
+    try testing.expectEqual(@as(usize, 3), b.received.items.len);
+    try testing.expectEqualStrings("old", b.received.items[0].data);
+    try testing.expectEqualStrings("new0", b.received.items[1].data);
+    try testing.expectEqualStrings("new1", b.received.items[2].data);
+    try testing.expectEqual(@as(usize, 1), b.incoming_resets);
+}
+
+test "DATA on an unnegotiated stream is acknowledged" {
+    var sim: Sim = undefined;
+    sim.init(2, .{}, .{});
+    defer sim.deinit();
+    try sim.connect();
+    const b = &sim.b;
+    const before_cum = b.association.receiver.?.cumulative_tsn;
+    try inject(b, struct {
+        fn f(w: *chunk.Writer, a: *Association) void {
+            const v = w.chunk(.data, 3, 13).?;
+            std.mem.writeInt(u32, v[0..4], a.receiver.?.cumulative_tsn +% 1, .big);
+            std.mem.writeInt(u16, v[4..6], a.inbound_streams, .big);
+            std.mem.writeInt(u16, v[6..8], 0, .big);
+            std.mem.writeInt(u32, v[8..12], 53, .big);
+            v[12] = 'x';
+        }
+    }.f);
+    try b.drain();
+    try testing.expectEqual(before_cum +% 1, b.association.receiver.?.cumulative_tsn);
+    try testing.expectEqual(@as(usize, 0), b.received.items.len);
+}

@@ -96,6 +96,9 @@ pub const Sender = struct {
     limit: usize,
     forward_tsn_needed: bool = false,
     partial_reliability: bool = true,
+    /// Messages with a lifetime, queued or outstanding. While there are
+    /// none, expiry needs no scan of the retransmission queue.
+    expiring: usize = 0,
     /// Streams whose buffered amount crossed below their threshold.
     low_events: std.ArrayList(u16) = .empty,
 
@@ -135,6 +138,7 @@ pub const Sender = struct {
 
     /// A message and its payload share one allocation.
     fn destroy(s: *Sender, m: *Message) void {
+        if (m.expires_at != null) s.expiring -= 1;
         const block: [*]align(@alignOf(Message)) u8 = @ptrCast(m);
         s.allocator.free(block[0 .. @sizeOf(Message) + m.data.len]);
     }
@@ -179,6 +183,7 @@ pub const Sender = struct {
             .expires_at = if (options.lifetime_ms) |l| now + @as(u64, l) * ms else null,
         };
         st.queue.pushBackAssumeCapacity(m);
+        if (m.expires_at != null) s.expiring += 1;
         st.buffered += data.len;
         s.held += data.len;
     }
@@ -288,7 +293,6 @@ pub const Sender = struct {
 
         while (true) {
             if (s.flight_size > 0 and s.flight_size >= s.cwnd) break;
-            // With a closed window, one chunk may probe it while nothing is in flight.
             if (s.peer_rwnd == 0 and s.flight_size > 0) break;
             const m = s.nextMessage(now) orelse break;
 
@@ -297,6 +301,9 @@ pub const Sender = struct {
             const room = @min(space & ~@as(usize, 3), s.maxChunkPayload());
             if (room == 0) break;
             const len: u16 = @intCast(@min(remaining, room));
+            // New data must fit the peer's window (RFC 9260 section 6.1, rule A),
+            // except one chunk that probes a closed window with nothing in flight.
+            if (s.flight_size > 0 and s.peer_rwnd < len) break;
             // Splitting a message that would fit a packet of its own only adds a
             // chunk header and a reassembly on the other side, so it waits instead.
             if (len < remaining and !w.isEmpty() and (remaining <= s.maxChunkPayload() or room < 64)) break;
@@ -513,6 +520,8 @@ pub const Sender = struct {
             if (o.state == .in_flight) s.flight_size -= o.len;
             s.held -= o.len;
             o.state = .abandoned;
+            // An abandoned chunk is never acked, so it can no longer time a round trip.
+            if (s.rtt_tsn == o.tsn) s.rtt_tsn = null;
         }
         if (!m.fullySent()) {
             // The rest never gets a TSN; the receiver discards the partial message.
@@ -525,7 +534,7 @@ pub const Sender = struct {
 
     /// Abandons messages whose lifetime ran out while waiting for an ack.
     pub fn expire(s: *Sender, now: u64) void {
-        if (!s.partial_reliability) return;
+        if (!s.partial_reliability or s.expiring == 0) return;
         var i: usize = 0;
         while (i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
@@ -536,7 +545,7 @@ pub const Sender = struct {
     }
 
     pub fn nextExpiry(s: *const Sender) ?u64 {
-        if (!s.partial_reliability) return null;
+        if (!s.partial_reliability or s.expiring == 0) return null;
         var next: ?u64 = null;
         var i: usize = 0;
         while (i < s.outstanding.len) : (i += 1) {
@@ -571,6 +580,7 @@ pub const Sender = struct {
 
         var entries: [64]struct { stream: u16, ssn: u16 } = undefined;
         var count: usize = 0;
+        var new_cumulative = s.advanced_ack;
         var i: usize = 0;
         while (i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
@@ -582,18 +592,23 @@ pub const Sender = struct {
                     if (before(e.ssn, m.ssn)) e.ssn = m.ssn;
                     break;
                 }
-            } else if (count < entries.len) {
+            } else {
+                if (count == entries.len) {
+                    new_cumulative = o.tsn -% 1;
+                    break;
+                }
                 entries[count] = .{ .stream = m.stream, .ssn = m.ssn };
                 count += 1;
             }
         }
 
         const value = w.chunk(.forward_tsn, 0, 4 + count * 4) orelse return false;
-        std.mem.writeInt(u32, value[0..4], s.advanced_ack, .big);
+        std.mem.writeInt(u32, value[0..4], new_cumulative, .big);
         for (entries[0..count], 0..) |e, j| {
             std.mem.writeInt(u16, value[4 + j * 4 ..][0..2], e.stream, .big);
             std.mem.writeInt(u16, value[6 + j * 4 ..][0..2], e.ssn, .big);
         }
+        // A shortened one is continued after its SACK, through updateAdvancedAck.
         s.forward_tsn_needed = false;
         return true;
     }

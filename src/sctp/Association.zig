@@ -208,7 +208,11 @@ pub fn pollEvent(a: *Association) ?Event {
     a.events.clearRetainingCapacity();
     a.event_head = 0;
     a.queued_messages = 0;
-    if (a.receiver) |*receiver| _ = receiver.pollDelivery();
+    if (a.receiver) |*receiver| {
+        receiver.releaseDelivered();
+        // A peer stalled on a closed window probes only every RTO.
+        if (a.isEstablished() and receiver.windowUpdateDue(a.mtu)) a.sack_needed = true;
+    }
     if (a.sender) |*sender| {
         if (sender.low_events.pop()) |stream| return .{ .buffered_amount_low = stream };
     }
@@ -269,9 +273,8 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
     var had_data = false;
     while (it.next() catch return) |c| {
         switch (c.type) {
-            .data => {
+            .data => if (try a.handleData(c)) {
                 had_data = true;
-                try a.handleData(c);
             },
             .init => return,
             .init_ack => try a.handleInitAck(head, c),
@@ -309,20 +312,31 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
     if (a.receiver) |*receiver| {
         if (!receiver.deferredResetDone()) {
             try receiver.completeDeferred();
+            // The replayed chunks may have completed messages.
+            a.queueDeliveries();
             if (receiver.deferredResetDone()) a.finishDeferredReset();
         }
     }
     a.startPendingResets();
 }
 
-fn handleData(a: *Association, c: chunk.Chunk) Allocator.Error!void {
-    if (!a.isEstablished() and a.state != .shutdown_sent) return;
-    const data = chunk.Data.parse(c) catch return a.protocolError();
-    if (data.stream >= a.inbound_streams) return;
+/// Returns whether the chunk was processed, which decides when to SACK.
+fn handleData(a: *Association, c: chunk.Chunk) Allocator.Error!bool {
+    if (!a.isEstablished() and a.state != .shutdown_sent) return false;
+    const data = chunk.Data.parse(c) catch {
+        a.protocolError();
+        return false;
+    };
     const receiver = &a.receiver.?;
+    if (data.stream >= a.inbound_streams) {
+        // Acknowledged so the peer stops retransmitting it (RFC 9260 section 6.5).
+        if (try receiver.discard(data.tsn) == .duplicate) a.sack_needed = true;
+        return true;
+    }
     const outcome = try receiver.receive(data);
     if (outcome == .duplicate or data.flags.immediate) a.sack_needed = true;
     if (outcome == .accepted) a.queueDeliveries();
+    return true;
 }
 
 fn queueDeliveries(a: *Association) void {
@@ -542,6 +556,15 @@ fn handleHeartbeatAck(a: *Association, c: chunk.Chunk) void {
 
 fn handleShutdown(a: *Association, c: chunk.Chunk) void {
     if (c.value.len < 4) return;
+    if (a.sender) |*sender| {
+        var sack: [12]u8 = @splat(0);
+        @memcpy(sack[0..4], c.value[0..4]);
+        // The window is unknown here; keep the one the last SACK reported.
+        const window: u32 = @intCast(@min(sender.peer_rwnd + sender.flight_size, std.math.maxInt(u32)));
+        std.mem.writeInt(u32, sack[4..8], window, .big);
+        const parsed = chunk.Sack.parse(.{ .type = .sack, .flags = 0, .value = &sack }) catch return;
+        _ = sender.onSack(a.now, &parsed) catch return a.protocolError();
+    }
     switch (a.state) {
         .established, .shutdown_pending, .shutdown_received => {
             a.state = .shutdown_received;
@@ -615,7 +638,8 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
     }
 
     var streams_buffer: [64]u16 = undefined;
-    const count = @min((value.len - 12) / 2, streams_buffer.len);
+    const count = (value.len - 12) / 2;
+    if (count > streams_buffer.len) return a.respond(seq, .denied);
     for (0..count) |i| streams_buffer[i] = std.mem.readInt(u16, value[12 + i * 2 ..][0..2], .big);
     const streams = streams_buffer[0..count];
 
@@ -809,7 +833,7 @@ pub fn handleTimeout(a: *Association, now: u64) void {
     if (a.sender) |*sender| {
         sender.expire(now);
         if (sender.t3_at) |at| if (now >= at) {
-            a.error_count += 1;
+            a.error_count +|= 1;
             if (a.error_count > a.config.max_retransmits) {
                 a.fail(.timeout);
                 return;
@@ -820,7 +844,7 @@ pub fn handleTimeout(a: *Association, now: u64) void {
 
     if (a.heartbeat_at) |at| if (now >= at and a.isEstablished()) {
         if (a.heartbeat_sent != null) {
-            a.error_count += 1;
+            a.error_count +|= 1;
             if (a.error_count > a.config.max_retransmits) {
                 a.fail(.timeout);
                 return;

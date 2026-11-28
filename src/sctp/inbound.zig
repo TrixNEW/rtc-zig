@@ -1,6 +1,7 @@
 //! Incoming side of an association: TSN tracking for SACKs, fragment
 //! reassembly, per-stream ordering, and FORWARD-TSN handling. Memory held
-//! for undelivered data is bounded by the advertised receive window.
+//! for undelivered data is bounded by the advertised receive window, with a
+//! small overcommit for the chunk that lets delivery progress.
 
 const std = @import("std");
 const chunk = @import("chunk.zig");
@@ -56,6 +57,10 @@ pub const Receiver = struct {
     /// Bytes held in fragments and pending messages.
     held: usize = 0,
     limit: usize,
+    /// Ordered messages waiting for an earlier SSN, across all streams.
+    pending_count: usize = 0,
+    /// Window in the last SACK, to tell when an update is worth sending.
+    advertised: u32,
 
     /// Messages ready for the application, stored back to back.
     ready: std.ArrayList(Ready) = .empty,
@@ -84,7 +89,27 @@ pub const Receiver = struct {
     };
 
     pub fn init(allocator: Allocator, peer_initial_tsn: u32, limit: usize) Receiver {
-        return .{ .allocator = allocator, .cumulative_tsn = peer_initial_tsn -% 1, .limit = limit };
+        return .{
+            .allocator = allocator,
+            .cumulative_tsn = peer_initial_tsn -% 1,
+            .limit = limit,
+            .advertised = @intCast(@min(limit, std.math.maxInt(u32))),
+        };
+    }
+
+    /// Stored fragments, pending messages, and deferred chunks each stay under
+    /// this count. Inserting into them is linear, and a peer within the
+    /// window could otherwise send tens of thousands of one-byte pieces. A
+    /// peer that respects the window sends far fewer: every fragment but the
+    /// last of a message fills a packet.
+    fn countLimit(r: *const Receiver) usize {
+        return @max(64, r.limit / 256);
+    }
+
+    /// Ceiling on held and undelivered bytes, past the window, for the chunks
+    /// taken regardless of it.
+    fn hardLimit(r: *const Receiver) usize {
+        return r.limit + r.limit / 4 + 2048;
     }
 
     pub fn deinit(r: *Receiver) void {
@@ -116,14 +141,28 @@ pub const Receiver = struct {
 
     pub fn pollDelivery(r: *Receiver) ?Delivery {
         if (r.ready_head == r.ready.items.len) {
-            r.ready.clearRetainingCapacity();
-            r.ready_bytes.clearRetainingCapacity();
-            r.ready_head = 0;
+            r.releaseDelivered();
             return null;
         }
         const entry = r.ready.items[r.ready_head];
         r.ready_head += 1;
         return .{ .stream = entry.stream, .ppid = entry.ppid, .data = r.ready_bytes.items[entry.offset..][0..entry.len] };
+    }
+
+    /// Frees the space of delivered messages once all of them are consumed.
+    pub fn releaseDelivered(r: *Receiver) void {
+        if (r.ready_head != r.ready.items.len) return;
+        r.ready.clearRetainingCapacity();
+        r.ready_bytes.clearRetainingCapacity();
+        r.ready_head = 0;
+    }
+
+    /// Whether the window grew enough since the last SACK that the peer,
+    /// which may be blocked on it, should hear about it now.
+    pub fn windowUpdateDue(r: *const Receiver, mtu: usize) bool {
+        const open = r.window();
+        if (open <= r.advertised) return false;
+        return open - r.advertised >= @min(r.limit / 2, 4 * mtu);
     }
 
     fn deliver(r: *Receiver, stream: u16, ppid: u32, parts: []const []const u8) Allocator.Error!void {
@@ -188,7 +227,12 @@ pub const Receiver = struct {
         if (tsn -% r.cumulative_tsn > max_tsn_window) return .dropped;
         // When the window is exhausted, only the chunk that advances the
         // cumulative ack is taken, so delivery can always make progress.
-        if (r.window() < data.payload.len and tsn != r.cumulative_tsn +% 1) return .dropped;
+        if (r.window() < data.payload.len) {
+            if (tsn != r.cumulative_tsn +% 1) return .dropped;
+            if (r.held + r.ready_bytes.items.len + data.payload.len > r.hardLimit()) return .dropped;
+        }
+        // Checked before the TSN is recorded: once acknowledged, data must not be dropped.
+        if (!r.hasRoomFor(data)) return .dropped;
 
         r.record(tsn) catch |err| switch (err) {
             error.Full => return .dropped,
@@ -211,6 +255,35 @@ pub const Receiver = struct {
         }
         try r.process(data);
         return .accepted;
+    }
+
+    /// Acknowledges a chunk without keeping its data, for DATA on a stream
+    /// that was never negotiated (RFC 9260 section 6.5).
+    pub fn discard(r: *Receiver, tsn: u32) Allocator.Error!Outcome {
+        if (r.seen(tsn)) {
+            r.recordDuplicate(tsn);
+            return .duplicate;
+        }
+        if (tsn -% r.cumulative_tsn > max_tsn_window) return .dropped;
+        r.record(tsn) catch |err| switch (err) {
+            error.Full => return .dropped,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return .accepted;
+    }
+
+    fn hasRoomFor(r: *const Receiver, data: chunk.Data) bool {
+        const limit = r.countLimit();
+        if (r.isDeferred(data.stream, data.tsn)) return r.deferred_chunks.items.len < limit;
+        if (data.flags.begin and data.flags.end) {
+            if (data.flags.unordered) return true;
+            const next_ssn = if (r.streams.getPtr(data.stream)) |st| st.next_ssn else 0;
+            return data.ssn == next_ssn or r.pending_count < limit;
+        }
+        if (r.assembling) |a| {
+            if (data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream) return true;
+        }
+        return r.fragments.items.len < limit;
     }
 
     fn isDeferred(r: *const Receiver, stream: u16, tsn: u32) bool {
@@ -402,17 +475,28 @@ pub const Receiver = struct {
         }
         try st.pending.insert(r.allocator, index, .{ .ssn = ssn, .ppid = ppid, .data = copy });
         r.held += len;
+        r.pending_count += 1;
     }
 
     fn flushPending(r: *Receiver, id: u16, st: *Stream) Allocator.Error!void {
-        while (st.pending.items.len > 0 and st.pending.items[0].ssn == st.next_ssn) {
-            const p = st.pending.items[0];
+        var count: usize = 0;
+        defer r.removePending(st, count);
+        for (st.pending.items) |p| {
+            if (p.ssn != st.next_ssn) break;
             try r.deliver(id, p.ppid, &.{p.data});
-            _ = st.pending.orderedRemove(0);
+            st.next_ssn +%= 1;
+            count += 1;
+        }
+    }
+
+    /// Frees the first `count` pending messages of `st` in one move.
+    fn removePending(r: *Receiver, st: *Stream, count: usize) void {
+        for (st.pending.items[0..count]) |p| {
             r.held -= p.data.len;
             r.allocator.free(p.data);
-            st.next_ssn +%= 1;
         }
+        st.pending.replaceRangeAssumeCapacity(0, count, &.{});
+        r.pending_count -= count;
     }
 
     /// Applies FORWARD-TSN (RFC 3758 section 3.6).
@@ -449,12 +533,16 @@ pub const Receiver = struct {
             };
             if (before(e.ssn, st.next_ssn)) continue;
             // Complete messages up to the skipped SSN are still delivered, in order.
-            while (st.pending.items.len > 0 and atOrBefore(st.pending.items[0].ssn, e.ssn)) {
-                const p = st.pending.orderedRemove(0);
-                try r.deliver(e.stream, p.ppid, &.{p.data});
-                r.held -= p.data.len;
-                r.allocator.free(p.data);
+            var count: usize = 0;
+            for (st.pending.items) |p| {
+                if (!atOrBefore(p.ssn, e.ssn)) break;
+                r.deliver(e.stream, p.ppid, &.{p.data}) catch |err| {
+                    r.removePending(st, count);
+                    return err;
+                };
+                count += 1;
             }
+            r.removePending(st, count);
             st.next_ssn = e.ssn +% 1;
             try r.flushPending(e.stream, st);
         }
@@ -512,11 +600,7 @@ pub const Receiver = struct {
     }
 
     fn clearStream(r: *Receiver, st: *Stream) void {
-        for (st.pending.items) |p| {
-            r.held -= p.data.len;
-            r.allocator.free(p.data);
-        }
-        st.pending.clearRetainingCapacity();
+        r.removePending(st, st.pending.items.len);
         st.next_ssn = 0;
     }
 
@@ -532,8 +616,9 @@ pub const Receiver = struct {
         const dups = @min(r.duplicate_count, room - gaps);
 
         const value = w.chunk(.sack, 0, 12 + (gaps + dups) * 4) orelse return false;
+        r.advertised = r.window();
         std.mem.writeInt(u32, value[0..4], r.cumulative_tsn, .big);
-        std.mem.writeInt(u32, value[4..8], r.window(), .big);
+        std.mem.writeInt(u32, value[4..8], r.advertised, .big);
         std.mem.writeInt(u16, value[8..10], @intCast(gaps), .big);
         std.mem.writeInt(u16, value[10..12], @intCast(dups), .big);
         for (r.ranges.items[0..gaps], 0..) |range, i| {
@@ -656,4 +741,83 @@ test "an interrupted assembly still completes after a gap" {
     _ = try r.receive(dataChunk(52, 0, .{}, "ef"));
     try testing.expectEqualStrings("abcdefgh", r.pollDelivery().?.data);
     try testing.expectEqual(@as(usize, 0), r.held);
+}
+
+test "a peer ignoring the window cannot grow memory past the hard limit" {
+    var r = Receiver.init(testing.allocator, 1, 4096);
+    defer r.deinit();
+    var payload: [1000]u8 = undefined;
+    @memset(&payload, 'x');
+    // Middle fragments of a message that never ends, each the next TSN.
+    var tsn: u32 = 1;
+    while (tsn < 2000) : (tsn += 1) _ = try r.receive(dataChunk(tsn, 0, .{}, &payload));
+    try testing.expect(r.held <= r.hardLimit());
+
+    // Whole ordered messages that wait forever for SSN 0.
+    var s = Receiver.init(testing.allocator, 1, 4096);
+    defer s.deinit();
+    tsn = 1;
+    while (tsn < 2000) : (tsn += 1) _ = try s.receive(dataChunk(tsn, @intCast(tsn), whole, &payload));
+    try testing.expect(s.held <= s.hardLimit());
+    try testing.expect(s.pending_count <= s.countLimit());
+}
+
+test "tiny fragments within the window stay bounded in count" {
+    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    defer r.deinit();
+    // Out of order, so none of them can join the in-order assembly.
+    var tsn: u32 = 3;
+    while (tsn < 60_000) : (tsn += 1) _ = try r.receive(dataChunk(tsn, 0, .{}, "m"));
+    try testing.expect(r.fragments.items.len <= r.countLimit());
+
+    var s = Receiver.init(testing.allocator, 1, 1 << 20);
+    defer s.deinit();
+    tsn = 60_000;
+    while (tsn > 2) : (tsn -= 1) _ = try s.receive(dataChunk(tsn, @intCast(tsn % 65536), whole, "z"));
+    try testing.expect(s.pending_count <= s.countLimit());
+}
+
+test "a large message completes once a slow application drains" {
+    const limit = 1 << 20;
+    var r = Receiver.init(testing.allocator, 1, limit);
+    defer r.deinit();
+    // The application has left a full window of messages undelivered.
+    var filler: [1024]u8 = undefined;
+    @memset(&filler, 'f');
+    var tsn: u32 = 1;
+    var ssn: u16 = 0;
+    while (r.window() > 0) : ({
+        tsn += 1;
+        ssn += 1;
+    }) try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(tsn, ssn, whole, &filler)));
+
+    // A message larger than the overcommit arrives as in-order fragments,
+    // each one retransmitted until it is taken.
+    var fragment: [1148]u8 = undefined;
+    @memset(&fragment, 'm');
+    const count = 384 * 1024 / fragment.len + 1;
+    var sent: usize = 0;
+    var drained = false;
+    var rounds: usize = 0;
+    while (sent < count) : (rounds += 1) {
+        try testing.expect(rounds < 10 * count);
+        const flags: chunk.DataFlags = .{ .begin = sent == 0, .end = sent == count - 1 };
+        switch (try r.receive(dataChunk(tsn, ssn, flags, &fragment))) {
+            .accepted => {
+                tsn += 1;
+                sent += 1;
+            },
+            .dropped => {
+                // Stalled on the window: the application catches up.
+                try testing.expect(!drained);
+                while (r.pollDelivery()) |_| {}
+                drained = true;
+            },
+            .duplicate => unreachable,
+        }
+    }
+    var last: ?Delivery = null;
+    while (r.pollDelivery()) |d| last = d;
+    try testing.expectEqual(count * fragment.len, last.?.data.len);
+    try testing.expect(drained);
 }
