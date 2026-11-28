@@ -19,6 +19,9 @@ const ms = std.time.ns_per_ms;
 const s = std.time.ns_per_s;
 
 var output_io: Io = undefined;
+/// Churn runs setup on one thread, so per-thread allocator caches of
+/// short-lived threads do not show up as growth.
+var threaded_setup = true;
 var implementation: []const u8 = "rtc-zig";
 var cipher_preference: rtc.dtls.CipherPreference = .aes_gcm;
 
@@ -147,14 +150,15 @@ fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certi
     defer gpa.free(watch.open);
     @memset(watch.open, 0);
     watch.remaining.store(count, .release);
-    const thread = try std.Thread.spawn(.{}, Opening.run, .{&watch});
+    const thread = if (threaded_setup) try std.Thread.spawn(.{}, Opening.run, .{&watch}) else null;
     const deadline = a.runtime.now() + 300 * s;
     while (watch.remaining.load(.acquire) > 0 and !watch.failed.load(.acquire) and a.runtime.now() < deadline) {
-        try a.runtime.poll(1 * ms);
+        try a.runtime.poll(if (threaded_setup) 1 * ms else 0);
         while (a.runtime.pollEvent()) |_| {}
+        if (!threaded_setup) watch.step(1 * ms);
     }
     watch.stop.store(true, .release);
-    thread.join();
+    if (thread) |t| t.join();
     if (watch.failed.load(.acquire)) return error.ConnectionFailed;
     if (watch.remaining.load(.acquire) > 0) return error.ConnectTimeout;
     return latency;
@@ -170,9 +174,13 @@ const Opening = struct {
     stop: std.atomic.Value(bool) = .init(false),
 
     fn run(o: *Opening) void {
+        while (!o.stop.load(.acquire) and o.remaining.load(.acquire) > 0) o.step(1 * ms);
+    }
+
+    fn step(o: *Opening, wait: u64) void {
         const rt = &o.side.runtime;
-        while (!o.stop.load(.acquire) and o.remaining.load(.acquire) > 0) {
-            rt.poll(1 * ms) catch return o.failed.store(true, .release);
+        {
+            rt.poll(wait) catch return o.failed.store(true, .release);
             while (rt.pollEvent()) |e| switch (e.event) {
                 .channel_open => {
                     const i = indexOf(o.side.peers.items, e.peer);
@@ -447,6 +455,7 @@ fn connectSerial(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, 
 /// Connects, exchanges a message, and destroys a pair `cycles` times in one
 /// process, sampling RSS so that growth from churn shows up.
 fn churn(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cycles: usize) !void {
+    threaded_setup = false;
     var a: Side = undefined;
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
