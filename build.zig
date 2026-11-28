@@ -30,8 +30,9 @@ pub fn build(b: *std.Build) void {
 
     const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });
     const interop = b.addRunArtifact(driver);
-    if (b.option([]const u8, "interop-peer", "Echo peer executable to test against instead of Pion")) |peer| {
-        interop.addArg(peer);
+    if (b.option([]const u8, "interop-peer", "Echo peer command to test against instead of Pion")) |command| {
+        var words = std.mem.tokenizeScalar(u8, command, ' ');
+        while (words.next()) |word| interop.addArg(word);
     } else {
         const pion = b.addSystemCommand(&.{ "go", "build", "-o" });
         pion.setCwd(b.path("interop/pion"));

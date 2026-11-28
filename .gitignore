@@ -4,3 +4,4 @@ zig-pkg/
 .deps/
 *.log
 interop/pion/pion-peer*
+node_modules/
