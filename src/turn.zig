@@ -27,7 +27,9 @@ const initial_rto_ms = 250;
 const max_attempts = 6;
 const permission_refresh = 240 * s;
 const channel_refresh = 540 * s;
-const max_permissions = 16;
+/// One per remote candidate the ICE agent may pair with the relay.
+const max_permissions = 32;
+const permission_retry = 5 * s;
 const first_channel: u16 = 0x4000;
 
 const Text = struct {
@@ -50,8 +52,11 @@ const Permission = struct {
     peer: IpAddress,
     installed: bool = false,
     refresh_at: u64 = 0,
+    retry_at: u64 = 0,
     channel: ?u16 = null,
     channel_bound: bool = false,
+    /// The server refused a ChannelBind; Send indications keep working.
+    channel_refused: bool = false,
     channel_refresh_at: u64 = 0,
 };
 
@@ -100,12 +105,17 @@ pub const Client = struct {
             if (next == null or r.retransmit_at < next.?) next = r.retransmit_at;
         }
         if (c.state != .allocated) return next;
-        if (next == null or c.refresh_at < next.?) next = c.refresh_at;
-        for (c.permissions.items) |p| {
-            if (p.installed and p.refresh_at < next.?) next = p.refresh_at;
-            if (p.channel_bound and p.channel_refresh_at < next.?) next = p.channel_refresh_at;
+        // A refresh already in flight is covered by its retransmission time.
+        if (!c.pending(.refresh, 0)) next = earliest(next, c.refresh_at);
+        for (c.permissions.items, 0..) |p, i| {
+            if (p.installed and !c.pending(.permission, i)) next = earliest(next, p.refresh_at);
+            if (p.channel_bound and !c.pending(.channel_bind, i)) next = earliest(next, p.channel_refresh_at);
         }
         return next;
+    }
+
+    fn earliest(current: ?u64, at: u64) u64 {
+        return if (current) |value| @min(value, at) else at;
     }
 
     pub fn handleTimeout(c: *Client, now: u64, outbox: *net.Outbox) !void {
@@ -123,9 +133,7 @@ pub const Client = struct {
                 continue;
             }
             if (r.attempts == max_attempts) {
-                const kind = r.kind;
-                _ = c.requests.swapRemove(i);
-                if (kind == .allocate or kind == .refresh) c.state = .failed;
+                c.fail(now, c.requests.swapRemove(i));
                 continue;
             }
             try c.send(now, r, outbox);
@@ -194,27 +202,32 @@ pub const Client = struct {
             if (std.mem.eql(u8, &r.transaction, &m.transaction_id)) break i;
         } else return;
 
-        // Only the first 401 may be unauthenticated; everything after must carry our key.
+        // Only the first 401 may be unauthenticated. Once there is a key, the
+        // one unauthenticated answer taken is 438, and it may only change the nonce.
+        var authenticated = true;
         if (c.key) |key| {
-            if (!m.verifyIntegrity(&key) and !(m.class == .failure and (m.error_code == 401 or m.error_code == 438))) return;
+            authenticated = m.verifyIntegrity(&key);
+            if (!authenticated and !(m.class == .failure and m.error_code == 438)) return;
         }
         const r = c.requests.swapRemove(index);
 
         if (m.class == .failure) {
             const code = m.error_code orelse 0;
             if ((code == 401 and c.key == null) or code == 438) {
-                const realm = m.realm orelse return c.fail(r);
-                const nonce = m.nonce orelse return c.fail(r);
-                if (!c.realm.set(realm) or !c.nonce.set(nonce)) return c.fail(r);
+                const realm = m.realm orelse return c.fail(now, r);
+                const nonce = m.nonce orelse return c.fail(now, r);
+                if (c.key != null and !std.mem.eql(u8, realm, c.realm.slice())) return c.fail(now, r);
+                if (!c.realm.set(realm) or !c.nonce.set(nonce)) return c.fail(now, r);
                 c.key = stun.longTermKey(c.server.username, realm, c.server.password);
                 return c.request(now, r.kind, r.permission, outbox);
             }
-            return c.fail(r);
+            return c.fail(now, r);
         }
+        if (!authenticated) return;
 
         switch (r.kind) {
             .allocate => {
-                c.relayed = m.xor_relayed_address orelse return c.fail(r);
+                c.relayed = m.xor_relayed_address orelse return c.fail(now, r);
                 c.mapped = m.xor_mapped_address;
                 c.state = .allocated;
                 c.refresh_at = now + refreshDelay(m.lifetime orelse 600);
@@ -233,11 +246,20 @@ pub const Client = struct {
         }
     }
 
-    fn fail(c: *Client, r: Request) void {
+    fn fail(c: *Client, now: u64, r: Request) void {
         switch (r.kind) {
             .allocate, .refresh => c.state = .failed,
-            .permission => c.permissions.items[r.permission].installed = false,
-            .channel_bind => c.permissions.items[r.permission].channel = null,
+            .permission => {
+                const p = &c.permissions.items[r.permission];
+                p.installed = false;
+                p.retry_at = now + permission_retry;
+            },
+            .channel_bind => {
+                const p = &c.permissions.items[r.permission];
+                p.channel = null;
+                p.channel_bound = false;
+                p.channel_refused = true;
+            },
         }
     }
 
@@ -247,7 +269,14 @@ pub const Client = struct {
 
     fn permissionFor(c: *Client, now: u64, peer: IpAddress, outbox: *net.Outbox) !?u8 {
         for (c.permissions.items, 0..) |p, i| {
-            if (net.sameHost(p.peer, peer) and p.peer.getPort() == peer.getPort()) return @intCast(i);
+            if (!net.sameHost(p.peer, peer) or p.peer.getPort() != peer.getPort()) continue;
+            const index: u8 = @intCast(i);
+            // A permission the server refused or never answered is asked for again, slowly.
+            if (!p.installed and now >= p.retry_at and !c.pending(.permission, index)) {
+                c.permissions.items[i].retry_at = now + permission_retry;
+                try c.request(now, .permission, index, outbox);
+            }
+            return index;
         }
         if (c.permissions.items.len >= max_permissions) return null;
         try c.permissions.append(c.allocator, .{ .peer = peer });
@@ -262,7 +291,7 @@ pub const Client = struct {
         if (c.state != .allocated) return;
         const index = (try c.permissionFor(now, peer, outbox)) orelse return;
         const p = &c.permissions.items[index];
-        if (p.channel != null) return;
+        if (p.channel != null or p.channel_refused) return;
         p.channel = first_channel + index;
         try c.request(now, .channel_bind, index, outbox);
     }
@@ -360,3 +389,62 @@ pub const Client = struct {
         outbox.commit(c.socket, c.server.address, b.finish().len);
     }
 };
+
+const testing = std.testing;
+
+test "refreshes in flight do not leave timers in the past" {
+    var prng = std.Random.DefaultPrng.init(1);
+    var c = Client.init(testing.allocator, prng.random(), net.first_relay, .{
+        .address = try IpAddress.parse("192.0.2.1", 3478),
+        .username = "user",
+        .password = "pass",
+    });
+    defer c.deinit();
+    var outbox: net.Outbox = .init(64);
+    defer outbox.deinit(testing.allocator);
+
+    c.started = true;
+    c.state = .allocated;
+    c.key = @splat(1);
+    const peer = try IpAddress.parse("198.51.100.7", 5000);
+    try c.bindChannel(0, peer, &outbox);
+    c.permissions.items[0].installed = true;
+    c.permissions.items[0].channel_bound = true;
+    c.requests.clearRetainingCapacity();
+
+    var now: u64 = 600 * s;
+    // The server never answers: retransmissions back off until the refresh fails.
+    var rounds: usize = 0;
+    while (c.state == .allocated) : (rounds += 1) {
+        try c.handleTimeout(now, &outbox);
+        const next = c.timeout() orelse break;
+        try testing.expect(next > now);
+        now = next;
+        var buffer: [net.max_datagram]u8 = undefined;
+        while (outbox.pop(&buffer)) |_| {}
+    }
+    try testing.expectEqual(.failed, c.state);
+    try testing.expect(rounds < 50);
+}
+
+test "a refused permission is asked for again later" {
+    var prng = std.Random.DefaultPrng.init(2);
+    var c = Client.init(testing.allocator, prng.random(), net.first_relay, .{
+        .address = try IpAddress.parse("192.0.2.1", 3478),
+        .username = "user",
+        .password = "pass",
+    });
+    defer c.deinit();
+    var outbox: net.Outbox = .init(64);
+    defer outbox.deinit(testing.allocator);
+    c.started = true;
+    c.state = .allocated;
+
+    const peer = try IpAddress.parse("198.51.100.7", 5000);
+    _ = try c.permissionFor(0, peer, &outbox);
+    c.fail(0, c.requests.swapRemove(0));
+    _ = try c.permissionFor(1 * s, peer, &outbox);
+    try testing.expectEqual(@as(usize, 0), c.requests.items.len);
+    _ = try c.permissionFor(permission_retry, peer, &outbox);
+    try testing.expectEqual(@as(usize, 1), c.requests.items.len);
+}
