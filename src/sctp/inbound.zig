@@ -275,11 +275,13 @@ pub const Receiver = struct {
     fn hasRoomFor(r: *const Receiver, data: chunk.Data) bool {
         const limit = r.countLimit();
         if (r.isDeferred(data.stream, data.tsn)) return r.deferred_chunks.items.len < limit;
-        if (data.flags.begin and data.flags.end) {
-            if (data.flags.unordered) return true;
+        // Any ordered chunk may end up pending, fragmented ones included;
+        // only the next SSN, which can always be delivered, gets past a full count.
+        if (!data.flags.unordered and r.pending_count >= limit) {
             const next_ssn = if (r.streams.getPtr(data.stream)) |st| st.next_ssn else 0;
-            return data.ssn == next_ssn or r.pending_count < limit;
+            if (data.ssn != next_ssn) return false;
         }
+        if (data.flags.begin and data.flags.end) return true;
         if (r.assembling) |a| {
             if (data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream) return true;
         }
@@ -820,4 +822,21 @@ test "a large message completes once a slow application drains" {
     while (r.pollDelivery()) |d| last = d;
     try testing.expectEqual(count * fragment.len, last.?.data.len);
     try testing.expect(drained);
+}
+
+test "fragmented ordered messages cannot get past the pending count" {
+    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    defer r.deinit();
+    // Two-fragment messages with SSN 1, 2, 3, ..., while SSN 0 never comes.
+    var tsn: u32 = 1;
+    var ssn: u16 = 1;
+    while (ssn < 20_000) : (ssn += 1) {
+        _ = try r.receive(dataChunk(tsn, ssn, .{ .begin = true }, "a"));
+        _ = try r.receive(dataChunk(tsn + 1, ssn, .{ .end = true }, "b"));
+        tsn += 2;
+    }
+    try testing.expect(r.pending_count <= r.countLimit());
+    // The message everything waits for is still taken.
+    _ = try r.receive(dataChunk(tsn, 0, whole, "zero"));
+    try testing.expectEqualStrings("zero", r.pollDelivery().?.data);
 }
