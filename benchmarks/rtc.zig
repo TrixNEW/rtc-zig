@@ -2,14 +2,19 @@
 //! thread, talk over loopback with full DTLS and SCTP. Workloads and output
 //! match benchmarks/libdatachannel and benchmarks/pion.
 //!
-//!     bench [--chacha20] rtt <round trips>
-//!     bench [--chacha20] throughput <message size> <seconds> [reliable|unreliable]
-//!     bench [--chacha20] connect <connections> [shards]
-//!     bench [--chacha20] connect-serial <connections>
-//!     bench [--chacha20] soak <seconds> <connections>
+//!     bench [flags] rtt <round trips>
+//!     bench [flags] throughput <message size> <seconds> [reliable|unreliable]
+//!     bench [flags] hol <pings>
+//!     bench [flags] connect <connections> [shards]
+//!     bench [flags] connect-serial <connections>
+//!     bench [flags] soak <seconds> <connections>
 //!
 //! With `shards` (Linux), the answering side runs that many runtimes on one
 //! port, each on its own thread, and the offering side that many runtimes too.
+//!
+//! Flags: `--chacha20` prefers ChaCha20-Poly1305; `--crc32c` turns off RFC
+//! 9653 zero checksums, which the other implementations do not negotiate
+//! with themselves, so every packet carries a CRC32c as theirs do.
 //!
 //! `--chacha20` prefers ChaCha20-Poly1305, the suite unpatched libdatachannel
 //! negotiates with Mbed TLS's default order, for an equal-crypto comparison.
@@ -28,6 +33,17 @@ var output_io: Io = undefined;
 var threaded_setup = true;
 var implementation: []const u8 = "rtc-zig";
 var cipher_preference: rtc.dtls.CipherPreference = .aes_gcm;
+var zero_checksum = true;
+
+fn peerConfig(certificate: *rtc.Certificate) rtc.Peer.Config {
+    return .{
+        .certificate = certificate,
+        .seed = undefined,
+        .connect_timeout_ms = 120_000,
+        .dtls_cipher_preference = cipher_preference,
+        .sctp = .{ .zero_checksum = zero_checksum },
+    };
+}
 
 /// Counts allocations, to report allocations per delivered message.
 const Counting = struct {
@@ -73,10 +89,14 @@ var counting: Counting = .{ .child = std.heap.smp_allocator };
 
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1 and std.mem.eql(u8, args[1], "--chacha20")) {
-        implementation = "rtc-zig-chacha20";
-        cipher_preference = .chacha20;
-        args = args[1..];
+    while (args.len > 1 and std.mem.startsWith(u8, args[1], "--")) : (args = args[1..]) {
+        if (std.mem.eql(u8, args[1], "--chacha20")) {
+            implementation = if (zero_checksum) "rtc-zig-chacha20" else "rtc-zig-chacha20-crc32c";
+            cipher_preference = .chacha20;
+        } else if (std.mem.eql(u8, args[1], "--crc32c")) {
+            implementation = if (cipher_preference == .chacha20) "rtc-zig-chacha20-crc32c" else "rtc-zig-crc32c";
+            zero_checksum = false;
+        } else return error.Usage;
     }
     if (args.len < 3) return error.Usage;
     const gpa = counting.allocator();
@@ -106,6 +126,8 @@ pub fn main(init: std.process.Init) !void {
         }
     } else if (std.mem.eql(u8, workload, "connect-serial")) {
         try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "hol")) {
+        try headOfLine(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else if (std.mem.eql(u8, workload, "soak")) {
         if (args.len < 4) return error.Usage;
         try soak(gpa, io, &certificate, try std.fmt.parseInt(u64, args[2], 10), try std.fmt.parseInt(usize, args[3], 10));
@@ -131,12 +153,7 @@ fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certi
 
     var description: [8192]u8 = undefined;
     for (0..count) |i| {
-        const config: rtc.Peer.Config = .{
-            .certificate = certificate,
-            .seed = undefined,
-            .connect_timeout_ms = 120_000,
-            .dtls_cipher_preference = cipher_preference,
-        };
+        const config = peerConfig(certificate);
         const ha = try a.runtime.createPeer(config, .{ .dedicated_socket = true });
         const hb = try b.runtime.createPeer(config, .{});
         try a.peers.append(gpa, ha);
@@ -235,6 +252,8 @@ fn deinitSides(gpa: std.mem.Allocator, a: *Side, b: *Side) void {
 const Echo = struct {
     side: *Side,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Larger messages are consumed without an echo.
+    max_echo: usize = std.math.maxInt(usize),
 
     fn run(e: *Echo) void {
         const rt = &e.side.runtime;
@@ -242,6 +261,7 @@ const Echo = struct {
             rt.poll(5 * ms) catch return;
             while (rt.pollEvent()) |event| switch (event.event) {
                 .message => |m| {
+                    if (m.data.len > e.max_echo) continue;
                     const p = rt.peer(event.peer) orelse continue;
                     p.send(m.channel, m.data, m.binary) catch {};
                 },
@@ -297,6 +317,82 @@ fn rtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usi
         .p99_us = percentile(samples, 99),
         .p999_us = percentile(samples, 99.9),
         .cpu_us_per_round_trip = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(count)),
+    });
+}
+
+/// Round trips of 64-byte pings on the unordered channel while 256 KiB
+/// messages stream one way on the reliable one. Without message
+/// interleaving (RFC 8260), each ping waits behind the message being sent.
+fn headOfLine(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+    _ = try establish(gpa, &a, &b, certificate, 1);
+
+    var echo: Echo = .{ .side = &b, .max_echo = 64 };
+    const thread = try std.Thread.spawn(.{}, Echo.run, .{&echo});
+    defer {
+        echo.stop.store(true, .release);
+        thread.join();
+    }
+
+    const peer = a.runtime.peer(a.peers.items[0]).?;
+    const bulk_channel = a.channels.items[0][0];
+    const ping_channel = a.channels.items[0][1];
+    const bulk = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(bulk);
+    @memset(bulk, 0x42);
+    const samples = try gpa.alloc(u64, count);
+    defer gpa.free(samples);
+    var received: usize = 0;
+    var lost: usize = 0;
+    const bulk_start = peer.stats().bytes_sent;
+    var ping: [64]u8 = @splat(0);
+    const start = a.runtime.now();
+    for (0..count) |i| {
+        // Keep the reliable channel busy without filling the shared send buffer.
+        while (peer.bufferedAmount(bulk_channel) < 512 * 1024) {
+            peer.send(bulk_channel, bulk, true) catch break;
+        }
+        std.mem.writeInt(u64, ping[0..8], i, .little);
+        const sent = a.runtime.now();
+        peer.send(ping_channel, &ping, true) catch {
+            lost += 1;
+            continue;
+        };
+        const deadline = sent + 2 * s;
+        while (a.runtime.now() < deadline) {
+            try a.runtime.poll(1 * ms);
+            var got = false;
+            while (a.runtime.pollEvent()) |event| switch (event.event) {
+                .message => |m| if (std.mem.readInt(u64, m.data[0..8], .little) == i) {
+                    got = true;
+                },
+                else => {},
+            };
+            if (got) {
+                samples[received] = a.runtime.now() - sent;
+                received += 1;
+                break;
+            }
+            while (peer.bufferedAmount(bulk_channel) < 512 * 1024) {
+                peer.send(bulk_channel, bulk, true) catch break;
+            }
+        } else lost += 1;
+    }
+    const elapsed = a.runtime.now() - start;
+    const sorted = samples[0..received];
+    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    if (sorted.len == 0) return error.NoPings;
+    try report("hol", .{
+        .pings = count,
+        .received = received,
+        .lost = lost,
+        .p50_us = percentile(sorted, 50),
+        .p99_us = percentile(sorted, 99),
+        .max_us = percentile(sorted, 100),
+        .sent_mib_per_second = @as(f64, @floatFromInt(peer.stats().bytes_sent - bulk_start)) / (@as(f64, @floatFromInt(elapsed)) / s) / (1024 * 1024),
     });
 }
 
@@ -522,12 +618,7 @@ fn connectSharded(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate,
     const start = servers[0].now();
     var description: [8192]u8 = undefined;
     for (0..count) |i| {
-        const config: rtc.Peer.Config = .{
-            .certificate = certificate,
-            .seed = undefined,
-            .connect_timeout_ms = 120_000,
-            .dtls_cipher_preference = cipher_preference,
-        };
+        const config = peerConfig(certificate);
         const client = &clients[i % shard_count];
         const server = &servers[i % shard_count];
         const offerer = client.peer(try client.createPeer(config, .{ .dedicated_socket = true })).?;
@@ -775,7 +866,7 @@ fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: 
     const connections = try gpa.alloc(SoakConnection, count);
     defer gpa.free(connections);
     for (connections) |*c| c.* = .{};
-    const config: rtc.Peer.Config = .{ .certificate = certificate, .seed = undefined, .dtls_cipher_preference = cipher_preference };
+    const config = peerConfig(certificate);
 
     var stats: struct {
         reliable: u64 = 0,

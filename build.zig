@@ -70,7 +70,12 @@ fn executable(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
 ) *std.Build.Module {
-    const module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize });
+    const module = b.createModule(.{
+        .root_source_file = b.path(path),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = rtc.sanitize_thread,
+    });
     module.addImport("rtc", rtc);
     return module;
 }

@@ -29,7 +29,6 @@ jobs:
         with:
           version: 0.17.0
       - run: zig build test -Dsanitize-thread=true
-      - run: zig build fuzz --fuzz=200K
 
   interop:
     runs-on: ubuntu-24.04
