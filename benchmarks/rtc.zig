@@ -132,34 +132,55 @@ fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certi
     }
 
     // Done when every answerer has both channels, so data can flow both ways.
-    var open = try gpa.alloc(u8, count);
-    defer gpa.free(open);
-    @memset(open, 0);
-    var remaining = count;
+    // Each side runs on its own thread, as the other implementations do.
+    var watch: Opening = .{ .side = b, .started = started, .latency = latency, .open = try gpa.alloc(u8, count) };
+    defer gpa.free(watch.open);
+    @memset(watch.open, 0);
+    watch.remaining.store(count, .release);
+    const thread = try std.Thread.spawn(.{}, Opening.run, .{&watch});
     const deadline = a.runtime.now() + 300 * s;
-    while (remaining > 0) {
-        if (a.runtime.now() > deadline) return error.ConnectTimeout;
-        try a.runtime.poll(0);
+    while (watch.remaining.load(.acquire) > 0 and !watch.failed.load(.acquire) and a.runtime.now() < deadline) {
+        try a.runtime.poll(1 * ms);
         while (a.runtime.pollEvent()) |_| {}
-        try b.runtime.poll(1 * ms);
-        while (b.runtime.pollEvent()) |e| switch (e.event) {
-            .channel_open => {
-                const i = indexOf(b.peers.items, e.peer);
-                open[i] += 1;
-                if (open[i] == 2) {
-                    latency[i] = b.runtime.now() - started[i];
-                    remaining -= 1;
-                }
-            },
-            .closed => |reason| {
-                std.debug.print("connection {d} failed: {t}\n", .{ indexOf(b.peers.items, e.peer), reason });
-                return error.ConnectionFailed;
-            },
-            else => {},
-        };
     }
+    watch.stop.store(true, .release);
+    thread.join();
+    if (watch.failed.load(.acquire)) return error.ConnectionFailed;
+    if (watch.remaining.load(.acquire) > 0) return error.ConnectTimeout;
     return latency;
 }
+
+const Opening = struct {
+    side: *Side,
+    started: []const u64,
+    latency: []u64,
+    open: []u8,
+    remaining: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(o: *Opening) void {
+        const rt = &o.side.runtime;
+        while (!o.stop.load(.acquire) and o.remaining.load(.acquire) > 0) {
+            rt.poll(1 * ms) catch return o.failed.store(true, .release);
+            while (rt.pollEvent()) |e| switch (e.event) {
+                .channel_open => {
+                    const i = indexOf(o.side.peers.items, e.peer);
+                    o.open[i] += 1;
+                    if (o.open[i] == 2) {
+                        o.latency[i] = rt.now() - o.started[i];
+                        _ = o.remaining.fetchSub(1, .acq_rel);
+                    }
+                },
+                .closed => |reason| {
+                    std.debug.print("connection {d} failed: {t}\n", .{ indexOf(o.side.peers.items, e.peer), reason });
+                    o.failed.store(true, .release);
+                },
+                else => {},
+            };
+        }
+    }
+};
 
 fn indexOf(handles: []const rtc.Runtime.Handle, handle: rtc.Runtime.Handle) usize {
     return std.mem.indexOfScalar(rtc.Runtime.Handle, handles, handle).?;

@@ -138,6 +138,14 @@ pub const Stats = struct {
     bytes_in_flight: usize,
 };
 
+const Early = struct {
+    socket: net.Socket,
+    relay: ?*turn.Client,
+    from: IpAddress,
+    len: u16,
+    bytes: [net.max_datagram]u8,
+};
+
 const Slot = struct {
     generation: u16 = 0,
     used: bool = false,
@@ -181,6 +189,7 @@ streams: std.array_hash_map.Auto(u16, u16) = .empty,
 events: std.ArrayList(Event) = .empty,
 event_head: usize = 0,
 
+early: ?*Early = null,
 connect_deadline: ?u64 = null,
 close_deadline: ?u64 = null,
 plain: [net.max_datagram]u8 = undefined,
@@ -217,6 +226,7 @@ pub fn destroy(p: *Peer) void {
     p.agent.deinit();
     p.outbox.deinit(p.allocator);
     if (p.remote_text) |text| p.allocator.free(text);
+    if (p.early) |early| p.allocator.destroy(early);
     for (p.channels.items) |*slot| p.freeSlot(slot);
     p.channels.deinit(p.allocator);
     p.streams.deinit(p.allocator);
@@ -437,7 +447,8 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
             p.agent.handleStun(now, socket, relay, from, &m, &p.outbox) catch {};
         },
         20...63 => {
-            if (!p.has_session or !p.agent.isVerified(socket, relay, from)) return;
+            if (!p.has_session) return;
+            if (!p.agent.isVerified(socket, relay, from)) return p.holdEarly(socket, relay, from, data);
             p.session.feed(now, data) catch return p.fail(.dtls_failed);
             while (true) {
                 const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);
@@ -450,6 +461,26 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
 }
 
 /// Moves the connection forward after any input.
+/// Keeps the first DTLS datagram that arrives from a known pair before our own
+/// check to it has been answered, which happens whenever the remote's check
+/// finishes first. Nothing is sent back until the path is verified; holding it
+/// only saves the remote a handshake retransmission.
+fn holdEarly(p: *Peer, socket: net.Socket, relay: ?*turn.Client, from: IpAddress, data: []const u8) void {
+    if (p.early != null or !p.agent.hasPair(socket, relay, from)) return;
+    const early = p.allocator.create(Early) catch return;
+    early.* = .{ .socket = socket, .relay = relay, .from = from, .len = @intCast(data.len), .bytes = undefined };
+    @memcpy(early.bytes[0..data.len], data);
+    p.early = early;
+}
+
+fn replayEarly(p: *Peer, now: u64) void {
+    const early = p.early orelse return;
+    if (!p.agent.isVerified(early.socket, early.relay, early.from)) return;
+    p.early = null;
+    defer p.allocator.destroy(early);
+    p.dispatch(now, early.socket, early.relay, early.from, early.bytes[0..early.len]);
+}
+
 fn advance(p: *Peer, now: u64) void {
     while (p.agent.pollEvent()) |event| switch (event) {
         .candidate => |c| p.emit(.{ .candidate = c }),
@@ -460,6 +491,7 @@ fn advance(p: *Peer, now: u64) void {
         },
     };
     if (p.state == .closed or p.state == .failed or !p.has_session) return;
+    p.replayEarly(now);
 
     if (p.agent.selectedPath()) |path| {
         // ChannelData framing costs 4 bytes instead of a 36-byte Send indication.

@@ -432,6 +432,14 @@ pub const Agent = struct {
     /// route; otherwise a peer that knows its own credentials could spoof
     /// another client's address. ICE-lite agents never check, so for them an
     /// authenticated request is all there is.
+    pub fn hasPair(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
+        const base = a.baseIndex(socket, relay) orelse return false;
+        for (a.pairs.items) |p| {
+            if (p.base == base and a.remote.items[p.remote].address.eql(&from)) return true;
+        }
+        return false;
+    }
+
     pub fn isVerified(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
         const base = a.baseIndex(socket, relay) orelse return false;
         for (a.pairs.items) |p| {

@@ -48,9 +48,12 @@ run() {
     go version
 } > "$out.env"
 
-run "$trials" rtt 10000
-for size in 64 256 512 1024 8192 65536; do run "$trials" throughput "$size" 5 reliable; done
-for size in 64 256 1024; do run "$trials" throughput "$size" 5 unreliable; done
+# ONLY=connect limits a run to the connection workloads.
+if [ "${ONLY:-}" != connect ]; then
+    run "$trials" rtt 10000
+    for size in 64 256 512 1024 8192 65536; do run "$trials" throughput "$size" 5 reliable; done
+    for size in 64 256 1024; do run "$trials" throughput "$size" 5 unreliable; done
+fi
 # A fresh process per trial: cold single connection setup.
 run 10 connect 1
 run "$trials" connect-serial 50
