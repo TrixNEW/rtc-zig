@@ -27,7 +27,7 @@ pub const Socket = switch (builtin.os.tag) {
     else => PosixSocket,
 };
 
-const max_wait = 4096;
+pub const max_wait = 4096;
 
 /// Waits until at least one socket is readable, setting `ready[i]` for each
 /// one that is. Returns false on timeout. Uses poll(2) or WSAPoll, which is
@@ -121,6 +121,7 @@ const LinuxSocket = struct {
     const ipproto_ipv6 = 41;
     const ipv6_v6only = 26;
     const msg_dontwait = 0x40;
+    const msg_trunc = 0x20;
 
     const Storage = linux.sockaddr.storage;
 
@@ -185,6 +186,7 @@ const LinuxSocket = struct {
             }
             var sent: usize = 0;
             var retried: ?usize = null;
+            var waited = false;
             while (sent < n) {
                 const rc = linux.sendmmsg(s.handle, headers[sent..n].ptr, @intCast(n - sent), 0);
                 switch (linux.errno(rc)) {
@@ -198,11 +200,14 @@ const LinuxSocket = struct {
                         retried = sent;
                     },
                     .AGAIN => {
-                        // The send buffer is full: wait briefly for room, then treat the
-                        // rest as lost, which retransmission and congestion control handle.
+                        // The send buffer is full: wait once, briefly, for room, then
+                        // treat the rest as lost, which retransmission and congestion
+                        // control handle. Waiting longer would stall every peer.
+                        if (waited) return;
+                        waited = true;
                         var pfd: [1]linux.pollfd = .{.{ .fd = s.handle, .events = linux.POLL.OUT, .revents = 0 }};
-                        const rc_poll = linux.poll(&pfd, 1, 10);
-                        if (linux.errno(rc_poll) != .SUCCESS or rc_poll == 0) break;
+                        const rc_poll = linux.poll(&pfd, 1, 1);
+                        if (linux.errno(rc_poll) != .SUCCESS or rc_poll == 0) return;
                     },
                     // One unroutable or oversized datagram must not block the others.
                     else => sent += 1,
@@ -239,10 +244,14 @@ const LinuxSocket = struct {
         }
         const rc = linux.recvmmsg(s.handle, &headers, @intCast(n), msg_dontwait, null);
         if (linux.errno(rc) != .SUCCESS) return 0;
-        for (headers[0..rc], out[0..rc], 0..) |h, *o, i| {
-            o.* = .{ .from = fromSockaddr(&names[i]), .data = buffer[i * net.max_datagram ..][0..h.len] };
+        var count: usize = 0;
+        for (headers[0..rc], 0..) |h, i| {
+            // Anything longer than the stack ever accepts arrives cut short; drop it whole.
+            if (h.hdr.flags & msg_trunc != 0) continue;
+            out[count] = .{ .from = fromSockaddr(&names[i]), .data = buffer[i * net.max_datagram ..][0..h.len] };
+            count += 1;
         }
-        return rc;
+        return count;
     }
 
     fn toSockaddr(address: IpAddress, storage: *Storage) linux.socklen_t {
@@ -355,14 +364,20 @@ const WindowsSocket = struct {
 
         var count: usize = 0;
         var used: usize = 0;
-        while (count < out.len and buffer.len - used >= net.max_datagram) {
+        // Oversized or refused datagrams are skipped, but only so many, so a
+        // flood of them cannot keep the thread here.
+        var skipped: usize = 0;
+        while (count < out.len and buffer.len - used >= net.max_datagram and skipped < out.len) {
             var storage: ws2.sockaddr.storage = undefined;
             var len: c_int = @sizeOf(ws2.sockaddr.storage);
             const slice = buffer[used..][0..net.max_datagram];
             const n = recvfrom(s.handle, slice.ptr, @intCast(slice.len), 0, &storage, &len);
             if (n < 0) {
                 const err = WSAGetLastError();
-                if (err == message_size or err == connection_reset) continue;
+                if (err == message_size or err == connection_reset) {
+                    skipped += 1;
+                    continue;
+                }
                 break;
             }
             out[count] = .{ .from = fromSockaddr(&storage), .data = slice[0..@intCast(n)] };

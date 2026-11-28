@@ -153,6 +153,9 @@ pub const Agent = struct {
     /// shows it has the new ones, so consent survives slow signaling.
     previous_ufrag: ?Credential = null,
     previous_pwd: ?Credential = null,
+    /// A local restart awaits the remote's new credentials. Checks meanwhile
+    /// name the old local ufrag, the only one the remote knows.
+    restart_pending: bool = false,
     remote_ufrag: ?Credential = null,
     remote_pwd: ?Credential = null,
     remote_complete: bool = false,
@@ -263,6 +266,7 @@ pub const Agent = struct {
     pub fn restart(a: *Agent) void {
         a.previous_ufrag = a.local_ufrag;
         a.previous_pwd = a.local_pwd;
+        a.restart_pending = true;
         a.generateCredentials();
         a.remote_complete = false;
     }
@@ -282,6 +286,7 @@ pub const Agent = struct {
             return;
         };
         if (std.mem.eql(u8, current.slice(), ufrag) and std.mem.eql(u8, a.remote_pwd.?.slice(), pwd)) return;
+        a.restart_pending = false;
 
         // New remote credentials mean a restart, so earlier checks are meaningless now.
         const previous = if (a.selected) |index| a.pairs.items[index] else null;
@@ -868,7 +873,8 @@ pub const Agent = struct {
         const space = try outbox.reserve(a.allocator, 512);
         var b = try stun.Builder.init(space, .binding, .request, transaction);
         var username: [513]u8 = undefined;
-        const name = std.fmt.bufPrint(&username, "{s}:{s}", .{ remote_ufrag, a.local_ufrag.slice() }) catch unreachable;
+        const local = if (a.restart_pending and a.previous_ufrag != null) &a.previous_ufrag.? else &a.local_ufrag;
+        const name = std.fmt.bufPrint(&username, "{s}:{s}", .{ remote_ufrag, local.slice() }) catch unreachable;
         try b.add(.username, name);
         try b.addU32(.priority, Candidate.computePriority(.prflx, a.bases.items[base].local_preference));
         if (a.role == .controlling) {

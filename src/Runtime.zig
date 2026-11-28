@@ -52,7 +52,7 @@ pub const Handle = packed struct(u64) {
 
 pub const Event = struct {
     peer: Handle,
-    /// Message data is borrowed until the next `pollEvent`.
+    /// Message data is borrowed until the next `pollEvent` or `poll`.
     event: Peer.Event,
 };
 
@@ -93,6 +93,8 @@ const Slot = struct {
     timer_at: ?u64 = null,
     has_events: bool = false,
     ufrag: [8]u8 = undefined,
+    /// Still routed while the peer answers its pre-restart credentials.
+    previous_ufrag: ?[8]u8 = null,
     routes: std.ArrayList(RouteKey) = .empty,
     dedicated: ?*Endpoint = null,
     relays: [max_relays_per_peer]?*Endpoint = @splat(null),
@@ -140,6 +142,13 @@ dirty: std.ArrayList(u32) = .empty,
 flushing: std.ArrayList(u32) = .empty,
 eventful: std.ArrayList(u32) = .empty,
 event_cursor: usize = 0,
+/// Set when a peer could not be queued for lack of memory; the next flush
+/// or event poll then scans every slot instead, so no peer is forgotten.
+dirty_overflow: bool = false,
+events_overflow: bool = false,
+/// A timer could not be pushed for lack of memory; every peer is
+/// rescheduled at the next poll, which wakes up soon to do it.
+timer_retry: bool = false,
 
 outgoing_endpoint: ?*Endpoint = null,
 outgoing: [batch_size]udp.Outgoing = undefined,
@@ -235,7 +244,7 @@ fn discoverReflexive(rt: *Runtime) !IpAddress {
         for (rt.config.stun_servers) |server| rt.shared.socket.send(rt.io, &.{.{ .to = rt.toWire(server), .data = message }});
         const deadline = rt.now() + 500 * std.time.ns_per_ms;
         while (rt.now() < deadline) {
-            const count = try rt.shared.socket.receive(rt.io, deadline - rt.now(), &rt.shared.incoming, &rt.shared.data);
+            const count = try rt.shared.socket.receive(rt.io, deadline -| rt.now(), &rt.shared.incoming, &rt.shared.data);
             for (rt.shared.incoming[0..count]) |in| {
                 const m = stun.parse(in.data) catch continue;
                 if (m.class != .success or !std.mem.eql(u8, &m.transaction_id, &transaction)) continue;
@@ -264,6 +273,9 @@ fn fromWire(rt: *const Runtime, address: IpAddress) IpAddress {
 /// with fresh secure randomness.
 pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Handle {
     if (rt.live >= rt.config.max_peers) return error.TooManyPeers;
+    // A lite agent never checks a path itself, so on a shared socket a remote
+    // that knows its own credentials could claim another client's address.
+    if (config.ice.lite and !options.dedicated_socket) return error.IceLiteNeedsDedicatedSocket;
     var peer_config = config;
     try rt.io.randomSecure(&peer_config.seed);
 
@@ -310,9 +322,9 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
 
 fn onDirty(context: *anyopaque, p: *Peer) void {
     const rt: *Runtime = @ptrCast(@alignCast(context));
+    // The peer stays marked dirty, so the overflow scan finds it.
     rt.dirty.append(rt.allocator, @intCast(p.user)) catch {
-        // Without room to queue it, the peer is picked up by its next timer instead.
-        p.clearDirty();
+        rt.dirty_overflow = true;
     };
 }
 
@@ -332,7 +344,9 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
         if (rt.routes.get(key) == handle.index) _ = rt.routes.remove(key);
     }
     slot.routes.clearAndFree(rt.allocator);
-    if (rt.ufrags.get(slot.ufrag) == handle.index) _ = rt.ufrags.remove(slot.ufrag);
+    rt.forgetUfrag(handle.index, slot.ufrag);
+    if (slot.previous_ufrag) |previous| rt.forgetUfrag(handle.index, previous);
+    slot.previous_ufrag = null;
     for (&slot.relays) |*relay| {
         if (relay.*) |endpoint| rt.removeEndpoint(endpoint);
         relay.* = null;
@@ -361,11 +375,18 @@ pub fn wake(rt: *Runtime) void {
 /// Sends pending output, waits up to `timeout_ns` (or until the next timer)
 /// for datagrams, processes them and any due timers, and sends the results.
 pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
+    if (rt.timer_retry) {
+        rt.timer_retry = false;
+        for (rt.slots.items, 0..) |slot, index| {
+            if (slot.peer) |p| rt.schedule(@intCast(index), p);
+        }
+    }
     try rt.flush();
 
     var current = rt.now();
     var deadline: ?u64 = if (timeout_ns) |t| current + t else null;
     if (rt.nextTimer()) |at| deadline = if (deadline) |d| @min(d, at) else at;
+    if (rt.timer_retry) deadline = @min(deadline orelse std.math.maxInt(u64), current + 10 * std.time.ns_per_ms);
 
     const wait: ?u64 = if (deadline) |d| d -| current else null;
     if (rt.extra.items.len == 0) {
@@ -450,6 +471,12 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
 fn rememberTransaction(rt: *Runtime, index: u32, data: []const u8) void {
     if (data.len < stun.header_len or !stun.isStun(data) or data[0] != 0 or data[1] != 1) return;
     const id = data[8..20].*;
+    if (rt.transactions.getPtr(id)) |owner| {
+        // A retransmission reuses its ID; queuing it again would let the
+        // older copy evict the entry still in use.
+        owner.* = index;
+        return;
+    }
     if (rt.transaction_order.len >= max_transactions) {
         const oldest = rt.transaction_order.popFront().?;
         _ = rt.transactions.remove(oldest);
@@ -460,14 +487,32 @@ fn rememberTransaction(rt: *Runtime, index: u32, data: []const u8) void {
     };
 }
 
-/// Re-registers a peer whose ICE restart changed its local ufrag.
+fn forgetUfrag(rt: *Runtime, index: u32, ufrag: [8]u8) void {
+    if (rt.ufrags.get(ufrag) == index) _ = rt.ufrags.remove(ufrag);
+}
+
+/// Keeps the ufrag table in step with the peer's credentials across ICE
+/// restarts: the new ufrag is routed at once, the old one until the remote
+/// has moved to the new credentials.
 fn trackUfrag(rt: *Runtime, index: u32, p: *Peer) void {
     const slot = &rt.slots.items[index];
     const current = p.agent.localUfrag()[0..8].*;
-    if (std.mem.eql(u8, &slot.ufrag, &current)) return;
-    rt.ufrags.put(rt.allocator, current, index) catch return;
-    if (rt.ufrags.get(slot.ufrag) == index) _ = rt.ufrags.remove(slot.ufrag);
-    slot.ufrag = current;
+    const previous: ?[8]u8 = if (p.agent.previousUfrag()) |u| u[0..8].* else null;
+    if (!std.mem.eql(u8, &slot.ufrag, &current)) {
+        rt.ufrags.put(rt.allocator, current, index) catch return;
+        const kept = if (previous) |u| std.mem.eql(u8, &u, &slot.ufrag) else false;
+        if (!kept) rt.forgetUfrag(index, slot.ufrag);
+        if (kept and slot.previous_ufrag != null) rt.forgetUfrag(index, slot.previous_ufrag.?);
+        slot.previous_ufrag = if (kept) slot.ufrag else slot.previous_ufrag;
+        slot.ufrag = current;
+    }
+    if (slot.previous_ufrag) |old| {
+        const still = if (previous) |u| std.mem.eql(u8, &u, &old) else false;
+        if (!still) {
+            rt.forgetUfrag(index, old);
+            slot.previous_ufrag = null;
+        }
+    }
 }
 
 fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
@@ -484,8 +529,9 @@ fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
         };
     }
     if (slot.routes.items.len >= max_routes_per_peer) {
-        if (!entry.found_existing) _ = rt.routes.remove(key);
-        return;
+        // A long-lived peer that keeps moving gives up its oldest address.
+        const oldest = slot.routes.orderedRemove(0);
+        if (rt.routes.get(oldest) == index) _ = rt.routes.remove(oldest);
     }
     slot.routes.append(rt.allocator, key) catch {
         if (!entry.found_existing) _ = rt.routes.remove(key);
@@ -509,23 +555,37 @@ fn fireTimers(rt: *Runtime, current: u64) void {
 
 fn flush(rt: *Runtime) !void {
     const current = rt.now();
-    while (rt.dirty.items.len > 0) {
+    while (rt.dirty.items.len > 0 or rt.dirty_overflow) {
+        if (rt.dirty_overflow) {
+            rt.dirty_overflow = false;
+            for (rt.slots.items, 0..) |slot, index| {
+                const p = slot.peer orelse continue;
+                if (p.dirty) rt.flushPeer(current, @intCast(index), p);
+            }
+        }
         std.mem.swap(std.ArrayList(u32), &rt.dirty, &rt.flushing);
         defer rt.flushing.clearRetainingCapacity();
         for (rt.flushing.items) |index| {
-            const slot = &rt.slots.items[index];
-            const p = slot.peer orelse continue;
-            p.clearDirty();
-            rt.trackUfrag(index, p);
-            rt.drainTransmits(current, index, p);
-            rt.schedule(index, p);
-            if (!slot.has_events) {
-                slot.has_events = true;
-                try rt.eventful.append(rt.allocator, index);
-            }
+            const p = rt.slots.items[index].peer orelse continue;
+            rt.flushPeer(current, index, p);
         }
     }
     rt.sendOutgoing();
+}
+
+fn flushPeer(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
+    const slot = &rt.slots.items[index];
+    p.clearDirty();
+    rt.trackUfrag(index, p);
+    rt.drainTransmits(current, index, p);
+    rt.schedule(index, p);
+    if (!slot.has_events) {
+        rt.eventful.append(rt.allocator, index) catch {
+            rt.events_overflow = true;
+            return;
+        };
+        slot.has_events = true;
+    }
 }
 
 fn drainTransmits(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
@@ -569,6 +629,7 @@ fn relayEndpoint(rt: *Runtime, index: u32, socket: net.Socket, server: IpAddress
 }
 
 fn addEndpoint(rt: *Runtime, bind: IpAddress, dual_stack: bool, owner: u32, id: net.Socket) !*Endpoint {
+    if (rt.extra.items.len + 1 >= udp.max_wait) return error.TooManySockets;
     try rt.extra.ensureUnusedCapacity(rt.allocator, 1);
     const endpoint = try rt.allocator.create(Endpoint);
     errdefer rt.allocator.destroy(endpoint);
@@ -601,7 +662,11 @@ fn schedule(rt: *Runtime, index: u32, p: *Peer) void {
         return;
     };
     if (slot.timer_at == at) return;
-    rt.timers.push(rt.allocator, .{ .at = at, .index = index, .generation = slot.generation }) catch return;
+    rt.timers.push(rt.allocator, .{ .at = at, .index = index, .generation = slot.generation }) catch {
+        slot.timer_at = null;
+        rt.timer_retry = true;
+        return;
+    };
     slot.timer_at = at;
 }
 
@@ -617,5 +682,12 @@ pub fn pollEvent(rt: *Runtime) ?Event {
     }
     rt.eventful.clearRetainingCapacity();
     rt.event_cursor = 0;
+    if (rt.events_overflow) {
+        for (rt.slots.items, 0..) |*slot, index| {
+            const p = slot.peer orelse continue;
+            if (p.pollEvent()) |event| return .{ .peer = .{ .index = @intCast(index), .generation = slot.generation }, .event = event };
+        }
+        rt.events_overflow = false;
+    }
     return null;
 }

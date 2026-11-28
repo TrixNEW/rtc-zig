@@ -228,3 +228,20 @@ test "a spoofed check cannot steal another client's route" {
     try testing.expectEqual(@as(usize, 0), t.received_on_server[1]);
     try testing.expectEqual(rtc.Peer.State.connected, v.getState());
 }
+
+test "ICE-lite peers are refused on the shared socket" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    try testing.expectError(error.IceLiteNeedsDedicatedSocket, pair.a.createPeer(.{
+        .certificate = &pair.certificate,
+        .seed = undefined,
+        .ice = .{ .lite = true },
+    }, .{}));
+    const handle = try pair.a.createPeer(.{
+        .certificate = &pair.certificate,
+        .seed = undefined,
+        .ice = .{ .lite = true },
+    }, .{ .dedicated_socket = true });
+    pair.a.destroyPeer(handle);
+}
