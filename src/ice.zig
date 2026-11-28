@@ -158,6 +158,9 @@ pub const Agent = struct {
     /// A local restart awaits the remote's new credentials. Checks meanwhile
     /// name the old local ufrag, the only one the remote knows.
     restart_pending: bool = false,
+    /// A lite agent may move its kept path once, to the first pair the
+    /// remote nominates with credentials from a restart.
+    lite_reselect: bool = false,
     remote_ufrag: ?Credential = null,
     remote_pwd: ?Credential = null,
     remote_complete: bool = false,
@@ -272,8 +275,11 @@ pub const Agent = struct {
     /// current path keeps carrying data, and consent keeps running on the old
     /// credentials, until the new checks select another.
     pub fn restart(a: *Agent) void {
-        a.previous_ufrag = a.local_ufrag;
-        a.previous_pwd = a.local_pwd;
+        // A restart retried before the answer keeps the credentials the remote knows.
+        if (!a.restart_pending) {
+            a.previous_ufrag = a.local_ufrag;
+            a.previous_pwd = a.local_pwd;
+        }
         a.restart_pending = true;
         a.generateCredentials();
         a.remote_complete = false;
@@ -312,6 +318,7 @@ pub const Agent = struct {
             a.remote.appendAssumeCapacity(previous_remote.?);
             a.pairs.appendAssumeCapacity(.{ .base = p.base, .remote = 0, .priority = p.priority, .state = .succeeded });
             a.selected = 0;
+            a.lite_reselect = a.config.lite;
         }
     }
 
@@ -619,9 +626,12 @@ pub const Agent = struct {
             // source address, so the first selection is final: later requests
             // cannot steer our traffic at some other address.
             pair.state = .succeeded;
-            if (a.selected == null) {
-                pair.nominated = m.use_candidate;
-                a.select(now, index);
+            if (a.selected == null or (a.lite_reselect and m.use_candidate)) {
+                a.lite_reselect = false;
+                if (a.selected != index) {
+                    pair.nominated = m.use_candidate;
+                    a.select(now, index);
+                }
             }
             if (a.selected == index) {
                 if (m.use_candidate) pair.nominated = true;
@@ -1371,4 +1381,42 @@ test "a lite agent keeps its first selected address" {
     try a.writeCheck(0, t.b_address, &transaction, b.localUfrag(), true, &t.a_out);
     _ = try deliverFrom(t.now, &t.a_out, try IpAddress.parse("192.0.2.1", 4000), &b, &t.b_out);
     try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
+}
+
+test "a restart retried before the answer keeps the credentials the remote knows" {
+    var seed = std.Random.DefaultPrng.init(12);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    const original = a.local_ufrag;
+    a.restart();
+    a.restart();
+    try testing.expectEqualStrings(original.slice(), a.previousUfrag().?);
+}
+
+test "a lite agent follows one nomination after an ICE restart" {
+    var seed = std.Random.DefaultPrng.init(13);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{ .lite = true }, .controlled);
+    defer b.deinit();
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    _ = drain(&t.a_out);
+    _ = drain(&t.b_out);
+
+    // The remote restarts from a new network and nominates its new address.
+    a.restart();
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    b.restart();
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    const moved = try IpAddress.parse("10.0.0.9", 1000);
+    for ([_]IpAddress{ moved, try IpAddress.parse("192.0.2.1", 4000) }) |from| {
+        var transaction: stun.TransactionId = undefined;
+        seed.random().bytes(&transaction);
+        try a.writeCheck(0, t.b_address, &transaction, b.localUfrag(), true, &t.a_out);
+        _ = try deliverFrom(t.now, &t.a_out, from, &b, &t.b_out);
+    }
+    // The first nomination moves the path; the next one cannot.
+    try testing.expect(b.selectedPath().?.remote.eql(&moved));
 }
