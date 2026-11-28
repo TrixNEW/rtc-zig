@@ -5,6 +5,7 @@
 //     bench rtt <round trips>
 //     bench throughput <message size> <seconds> [reliable|unreliable]
 //     bench connect <connections>
+//     bench connect-serial <connections>
 
 #include <rtc/rtc.h>
 
@@ -56,7 +57,6 @@ struct Pair {
 	atomic_int failed;
 	uint64_t started;
 	_Atomic uint64_t ready_at;
-	// Workload hooks.
 	void (*on_message)(Pair *pair, int dc, const char *data, int size);
 	void *user;
 };

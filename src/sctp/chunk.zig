@@ -327,7 +327,6 @@ test "packet round trip with checksum" {
 }
 
 test "known CRC32C value" {
-    // Check value of CRC-32C for "123456789".
     var crc = Crc32c.init();
     crc.update("123456789");
     try std.testing.expectEqual(@as(u32, 0xE3069283), crc.final());

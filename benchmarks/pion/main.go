@@ -7,6 +7,7 @@
 //	pion-bench rtt <round trips>
 //	pion-bench throughput <message size> <seconds> [reliable|unreliable]
 //	pion-bench connect <connections>
+//	pion-bench connect-serial <connections>
 package main
 
 import (
