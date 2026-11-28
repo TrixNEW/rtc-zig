@@ -95,7 +95,8 @@ and Bedrock's own configuration were not exercised.
   untested.
 - Verification: unit and simulation tests in Debug, ReleaseSafe, and
   ReleaseFast on both systems, ThreadSanitizer on Linux (Mbed TLS included),
-  deterministic mutational fuzzing, allocation-failure tests, the interop runs
-  above, and a two-hour soak (50 connections, one replaced per second, mixed
-  traffic; no loss and flat memory). Not yet done: coverage-guided fuzzing,
-  memory sanitizers, and any run of the CI workflow.
+  deterministic mutational fuzzing, coverage-guided fuzzing of STUN, SDP, and
+  SCTP (`zig build fuzz --fuzz=2M`, no failures), allocation-failure tests, the
+  interop runs above, and a two-hour soak (50 connections, one replaced per
+  second, mixed traffic; no loss and flat memory). Not yet done: long fuzzing
+  campaigns, memory sanitizers, and any run of the CI workflow.

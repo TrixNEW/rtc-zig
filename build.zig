@@ -31,7 +31,10 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(usize, "fuzz_iterations", b.option(usize, "fuzz-iterations", "Inputs per fuzz target") orelse 5000);
     integration.addOptions("options", options);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = integration })).step);
+    const integration_tests = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
+    test_step.dependOn(&integration_tests.step);
+    // `zig build fuzz --fuzz[=limit]` explores the coverage-guided targets in tests/fuzz.zig.
+    b.step("fuzz", "Run the integration tests, which hold the fuzz targets").dependOn(&integration_tests.step);
 
     const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });
     const interop = b.addRunArtifact(driver);

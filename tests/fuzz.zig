@@ -354,3 +354,84 @@ test "connection survives allocation failures mid-stream" {
         }
     }
 }
+
+// Coverage-guided targets: `zig build test --fuzz` explores them; a plain
+// test run only replays the corpus.
+
+test "coverage: STUN messages" {
+    var sample: [256]u8 = undefined;
+    const id: [12]u8 = @splat(3);
+    var b = try rtc.stun.Builder.init(&sample, .binding, .request, &id);
+    try b.add(.username, "abcdefgh:ijkl");
+    try b.addU32(.priority, 1);
+    try b.addIntegrity("password");
+    try b.addFingerprint();
+    try testing.fuzz({}, stunOne, .{ .corpus = &.{b.finish()} });
+}
+
+fn stunOne(_: void, smith: *testing.Smith) !void {
+    var buffer: [rtc.max_datagram]u8 = undefined;
+    const m = rtc.stun.parse(buffer[0..smith.slice(&buffer)]) catch return;
+    _ = m.verifyIntegrity("password");
+}
+
+test "coverage: SDP and candidates" {
+    const offer =
+        "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n" ++
+        "c=IN IP4 0.0.0.0\r\na=mid:0\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef012345\r\n" ++
+        "a=fingerprint:sha-256 6B:8B:5D:EA:59:04:20:23:29:C8:87:1C:CD:87:32:BE:DD:8C:66:A5:8E:50:55:EA:8C:D3:B6:5C:09:5E:D6:BC\r\n" ++
+        "a=setup:actpass\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n" ++
+        "a=candidate:1 1 udp 2122260223 192.168.0.196 46243 typ host\r\n";
+    try testing.fuzz({}, sdpOne, .{ .corpus = &.{ offer, "candidate:2 1 udp 1686052607 203.0.113.9 46243 typ srflx raddr 192.168.0.196 rport 46243" } });
+}
+
+fn sdpOne(_: void, smith: *testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const text = buffer[0..smith.slice(&buffer)];
+    _ = rtc.sdp.parse(text) catch {};
+    _ = rtc.sdp.parseCandidate(text) catch {};
+}
+
+test "coverage: SCTP packets into an established association" {
+    try testing.fuzz({}, sctpOne, .{ .corpus = &.{ &.{ 0, 3, 0, 17, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 53, 'x' }, &.{ 3, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 0, 0 } } });
+}
+
+/// Each input is a series of chunk areas; every one is sent as a packet from
+/// the peer, with valid ports and tag and a zero checksum, which the
+/// association accepts over DTLS.
+fn sctpOne(_: void, smith: *testing.Smith) !void {
+    var prng = std.Random.DefaultPrng.init(1);
+    var a: rtc.SctpAssociation = undefined;
+    var b: rtc.SctpAssociation = undefined;
+    a.init(testing.allocator, prng.random(), .{}, 1160);
+    defer a.deinit();
+    b.init(testing.allocator, prng.random(), .{}, 1160);
+    defer b.deinit();
+    a.connect(0);
+    b.connect(0);
+    var now: u64 = 0;
+    var buffer: [1200]u8 = undefined;
+    while (!a.isEstablished() or !b.isEstablished()) : (now += std.time.ns_per_ms) {
+        while (a.pollPacket(now, &buffer)) |p| try b.handlePacket(now, p);
+        while (b.pollPacket(now, &buffer)) |p| try a.handlePacket(now, p);
+        if (now > std.time.ns_per_s) return error.NotEstablished;
+    }
+    while (a.pollEvent()) |_| {}
+    while (b.pollEvent()) |_| {}
+
+    var packet: [1200]u8 = undefined;
+    for (0..32) |_| {
+        if (smith.eosWeightedSimple(1, 3)) break;
+        std.mem.writeInt(u16, packet[0..2], 5000, .big);
+        std.mem.writeInt(u16, packet[2..4], 5000, .big);
+        std.mem.writeInt(u32, packet[4..8], b.local_tag, .big);
+        @memset(packet[8..12], 0);
+        const len = 12 + smith.slice(packet[12..]);
+        try b.handlePacket(now, packet[0..len]);
+        now += smith.valueRangeAtMost(u64, 0, 2 * std.time.ns_per_s);
+        b.handleTimeout(now);
+        while (b.pollEvent()) |_| {}
+        while (b.pollPacket(now, &buffer)) |p| a.handlePacket(now, p) catch {};
+        while (a.pollEvent()) |_| {}
+    }
+}
