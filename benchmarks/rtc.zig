@@ -4,8 +4,11 @@
 //!
 //!     bench [--chacha20] rtt <round trips>
 //!     bench [--chacha20] throughput <message size> <seconds> [reliable|unreliable]
-//!     bench [--chacha20] connect <connections>
+//!     bench [--chacha20] connect <connections> [shards]
 //!     bench [--chacha20] connect-serial <connections>
+//!
+//! With `shards` (Linux), the answering side runs that many runtimes on one
+//! port, each on its own thread, and the offering side that many runtimes too.
 //!
 //! `--chacha20` prefers ChaCha20-Poly1305, the suite unpatched libdatachannel
 //! negotiates with Mbed TLS's default order, for an equal-crypto comparison.
@@ -93,7 +96,13 @@ pub fn main(init: std.process.Init) !void {
         const reliable = args.len < 5 or std.mem.eql(u8, args[4], "reliable");
         try throughput(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10), try std.fmt.parseInt(u64, args[3], 10), reliable);
     } else if (std.mem.eql(u8, workload, "connect")) {
-        try connect(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+        const count = try std.fmt.parseInt(usize, args[2], 10);
+        const shards = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 0;
+        if (shards == 0) {
+            try connect(gpa, io, &certificate, count);
+        } else {
+            try connectSharded(gpa, io, &certificate, count, shards);
+        }
     } else if (std.mem.eql(u8, workload, "connect-serial")) {
         try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else if (std.mem.eql(u8, workload, "churn")) {
@@ -417,6 +426,151 @@ fn connect(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count:
     std.mem.sort(u64, latency, {}, std.sort.asc(u64));
     try report("connect", .{
         .connections = count,
+        .total_ms = @as(f64, @floatFromInt(total)) / ms,
+        .connections_per_second = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(total)) / s),
+        .p50_ms = percentile(latency, 50) / 1000.0,
+        .p99_ms = percentile(latency, 99) / 1000.0,
+        .rss_per_connection_kib = @as(f64, @floatFromInt(rss_after -| rss_before)) / 1024.0 / @as(f64, @floatFromInt(count * 2)),
+        .cpu_ms_per_connection = @as(f64, @floatFromInt(cpu)) / ms / @as(f64, @floatFromInt(count)),
+    });
+}
+
+const Worker = struct {
+    runtime: *rtc.Runtime,
+    /// Answering peers on this runtime and their connection numbers; empty
+    /// for offering runtimes, which only need driving.
+    handles: std.ArrayList(rtc.Runtime.Handle) = .empty,
+    connections: std.ArrayList(usize) = .empty,
+    open: std.ArrayList(u8) = .empty,
+    started: []const u64,
+    latency: []u64,
+    remaining: *std.atomic.Value(usize),
+    failed: *std.atomic.Value(bool),
+    stop: *std.atomic.Value(bool),
+
+    fn deinit(w: *Worker, gpa: std.mem.Allocator) void {
+        w.handles.deinit(gpa);
+        w.connections.deinit(gpa);
+        w.open.deinit(gpa);
+    }
+
+    fn run(w: *Worker) void {
+        const rt = w.runtime;
+        while (!w.stop.load(.acquire)) {
+            rt.poll(1 * ms) catch return w.failed.store(true, .release);
+            while (rt.pollEvent()) |e| switch (e.event) {
+                .channel_open => {
+                    const i = std.mem.indexOfScalar(rtc.Runtime.Handle, w.handles.items, e.peer) orelse continue;
+                    w.open.items[i] += 1;
+                    if (w.open.items[i] == 2) {
+                        const connection = w.connections.items[i];
+                        w.latency[connection] = rt.now() - w.started[connection];
+                        _ = w.remaining.fetchSub(1, .acq_rel);
+                    }
+                },
+                .closed => w.failed.store(true, .release),
+                else => {},
+            };
+        }
+    }
+};
+
+/// `connect` across `shard_count` answering runtimes sharing one port and as
+/// many offering runtimes, every runtime on its own thread.
+fn connectSharded(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize, shard_count: usize) !void {
+    const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
+    const servers = try gpa.alloc(rtc.Runtime, shard_count);
+    defer gpa.free(servers);
+    try rtc.Runtime.initShards(servers, gpa, io, .{ .bind = loopback });
+    defer for (servers) |*r| r.deinit();
+    const clients = try gpa.alloc(rtc.Runtime, shard_count);
+    defer gpa.free(clients);
+    var initialized: usize = 0;
+    defer for (clients[0..initialized]) |*r| r.deinit();
+    for (clients) |*r| {
+        try r.init(gpa, io, .{ .bind = loopback });
+        initialized += 1;
+    }
+
+    const started = try gpa.alloc(u64, count);
+    defer gpa.free(started);
+    const latency = try gpa.alloc(u64, count);
+    defer gpa.free(latency);
+    @memset(latency, 0);
+    var remaining: std.atomic.Value(usize) = .init(count);
+    var failed: std.atomic.Value(bool) = .init(false);
+    var stop: std.atomic.Value(bool) = .init(false);
+
+    const workers = try gpa.alloc(Worker, 2 * shard_count);
+    defer gpa.free(workers);
+    for (workers, 0..) |*w, i| w.* = .{
+        .runtime = if (i < shard_count) &servers[i] else &clients[i - shard_count],
+        .started = started,
+        .latency = latency,
+        .remaining = &remaining,
+        .failed = &failed,
+        .stop = &stop,
+    };
+    defer for (workers) |*w| w.deinit(gpa);
+
+    const rss_before = process.residentBytes();
+    const cpu_start = process.cpuTime();
+    const start = servers[0].now();
+    var description: [8192]u8 = undefined;
+    for (0..count) |i| {
+        const config: rtc.Peer.Config = .{
+            .certificate = certificate,
+            .seed = undefined,
+            .connect_timeout_ms = 120_000,
+            .dtls_cipher_preference = cipher_preference,
+        };
+        const client = &clients[i % shard_count];
+        const server = &servers[i % shard_count];
+        const offerer = client.peer(try client.createPeer(config, .{ .dedicated_socket = true })).?;
+        const answer_handle = try server.createPeer(config, .{});
+        const answerer = server.peer(answer_handle).?;
+        _ = try offerer.createChannel(.{ .label = "ReliableDataChannel" });
+        _ = try offerer.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 });
+        const w = &workers[i % shard_count];
+        try w.handles.append(gpa, answer_handle);
+        try w.connections.append(gpa, i);
+        try w.open.append(gpa, 0);
+
+        started[i] = server.now();
+        var out: Io.Writer = .fixed(&description);
+        try offerer.createOffer(client.now(), &out);
+        try answerer.setRemoteDescription(server.now(), .offer, out.buffered());
+        out = .fixed(&description);
+        try answerer.createAnswer(server.now(), &out);
+        try offerer.setRemoteDescription(client.now(), .answer, out.buffered());
+    }
+
+    const threads = try gpa.alloc(std.Thread, workers.len);
+    defer gpa.free(threads);
+    var spawned: usize = 0;
+    defer {
+        stop.store(true, .release);
+        for (threads[0..spawned]) |t| t.join();
+    }
+    for (workers, threads) |*w, *t| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+        spawned += 1;
+    }
+    const deadline = start + 300 * s;
+    while (remaining.load(.acquire) > 0 and !failed.load(.acquire) and servers[0].now() < deadline) {
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    const total = servers[0].now() - start;
+    const cpu = process.cpuTime() - cpu_start;
+    if (failed.load(.acquire)) return error.ConnectionFailed;
+    if (remaining.load(.acquire) > 0) return error.ConnectTimeout;
+    try io.sleep(.fromSeconds(1), .awake);
+    const rss_after = process.residentBytes();
+
+    std.mem.sort(u64, latency, {}, std.sort.asc(u64));
+    try report("connect", .{
+        .connections = count,
+        .shards = shard_count,
         .total_ms = @as(f64, @floatFromInt(total)) / ms,
         .connections_per_second = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(total)) / s),
         .p50_ms = percentile(latency, 50) / 1000.0,
