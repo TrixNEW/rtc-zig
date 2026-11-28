@@ -32,3 +32,9 @@ jobs:
         with:
           go-version: "1.24"
       - run: zig build interop
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci && npx playwright install --with-deps chromium
+        working-directory: interop/browser
+      - run: zig build interop "-Dinterop-peer=node interop/browser/peer.mjs"

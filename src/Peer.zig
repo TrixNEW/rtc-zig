@@ -11,7 +11,27 @@
 //! - Data passed to `send` is copied. Message data in an event is borrowed
 //!   until the next `pollEvent`. A transmit's data lives in the caller's buffer.
 //! - A peer is not thread-safe; call it from one thread at a time. It never
-//!   calls back into the caller.
+//!   calls back into the caller, except through `notify`, which only flags
+//!   that there is work and must not call into the peer.
+//! - Events must be drained: undelivered messages count against the SCTP
+//!   receive window, and DCEP and stream resets are acted on as they are polled.
+//!
+//! Sending and backpressure:
+//! - `send` succeeding means the message is queued, not delivered. Reliable
+//!   messages are retransmitted until acknowledged or the association fails.
+//!   Messages on channels with `max_retransmits` or `max_lifetime_ms` are
+//!   dropped only under that policy.
+//! - When the send buffer (`sctp.send_buffer`) is full, `send` returns
+//!   `error.WouldBlock` and nothing is queued. `buffered_amount_low` follows
+//!   once `bufferedAmount` falls to the channel's threshold.
+//!
+//! Closing and failure:
+//! - `close` lets queued data out, then shuts SCTP and DTLS down; `abort`
+//!   sends ABORT and close_notify immediately. Both are idempotent.
+//! - ICE, DTLS, or SCTP failure, and `connect_timeout_ms` passing, end the
+//!   peer with one `closed` event carrying the reason; `channel_closed` is
+//!   emitted for every open channel first. After that the peer only drains
+//!   what is already queued.
 //!
 //! Security: the remote is authenticated only by the DTLS fingerprint in its
 //! description. The application must make sure that description reached it
