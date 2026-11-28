@@ -3,13 +3,15 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const sanitize_thread = b.option(bool, "sanitize-thread", "Build with ThreadSanitizer, Mbed TLS included") orelse false;
 
-    const mbedtls = buildMbedtls(b, target, optimize);
+    const mbedtls = buildMbedtls(b, target, optimize, sanitize_thread);
     const rtc = b.addModule("rtc", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .sanitize_thread = sanitize_thread,
     });
     rtc.addImport("mbedtls", mbedtls.bindings);
     rtc.linkLibrary(mbedtls.library);
@@ -23,6 +25,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/root.zig"),
         .target = target,
         .optimize = optimize,
+        .sanitize_thread = sanitize_thread,
     });
     integration.addImport("rtc", rtc);
     const options = b.addOptions();
@@ -80,6 +83,7 @@ fn buildMbedtls(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
+    sanitize_thread: bool,
 ) Mbedtls {
     const upstream = b.dependency("mbedtls", .{});
     const config = b.path("src/dtls");
@@ -90,6 +94,7 @@ fn buildMbedtls(
         .target = target,
         .optimize = crypto_optimize,
         .link_libc = true,
+        .sanitize_thread = sanitize_thread,
     });
     module.addIncludePath(upstream.path("include"));
     module.addIncludePath(config);
@@ -124,6 +129,7 @@ fn buildMbedtls(
         .target = target,
         .optimize = crypto_optimize,
         .link_libc = true,
+        .sanitize_thread = sanitize_thread,
     });
     ecc.addImport("mbedtls", bindings);
     const ecc_library = b.addLibrary(.{ .name = "rtc-ecc", .root_module = ecc, .linkage = .static });
@@ -133,6 +139,7 @@ fn buildMbedtls(
         .target = target,
         .optimize = crypto_optimize,
         .link_libc = true,
+        .sanitize_thread = sanitize_thread,
     });
     ecc_tests.addImport("mbedtls", bindings);
     ecc_tests.linkLibrary(library);
