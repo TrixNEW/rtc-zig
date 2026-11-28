@@ -14,15 +14,31 @@ pub const Error = error{ DtlsFailure, OutOfMemory };
 
 pub const Role = enum { client, server };
 
-/// Preference order: AES-GCM uses AES-NI where available, while Mbed TLS's
-/// ChaCha20 is portable C. ECDHE-RSA stays for peers with RSA certificates.
-const ciphersuites = [_]c_int{
+pub const CipherPreference = enum {
+    /// AES-GCM first: fastest where the CPU has AES instructions.
+    aes_gcm,
+    /// ChaCha20-Poly1305 first: faster on CPUs without them.
+    chacha20,
+};
+
+/// ECDHE-RSA stays for peers with RSA certificates.
+const aes_first = [_]c_int{
     c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
     c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
     c.MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
     c.MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     c.MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    0,
+};
+
+const chacha_first = [_]c_int{
+    c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    c.MBEDTLS_TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    c.MBEDTLS_TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+    c.MBEDTLS_TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    c.MBEDTLS_TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     0,
 };
 
@@ -165,7 +181,7 @@ pub const Session = struct {
 
         const endpoint = if (role == .client) c.MBEDTLS_SSL_IS_CLIENT else c.MBEDTLS_SSL_IS_SERVER;
         try check(c.mbedtls_ssl_config_defaults(&s.config, endpoint, c.MBEDTLS_SSL_TRANSPORT_DATAGRAM, c.MBEDTLS_SSL_PRESET_DEFAULT));
-        c.mbedtls_ssl_conf_ciphersuites(&s.config, &ciphersuites);
+        c.mbedtls_ssl_conf_ciphersuites(&s.config, &aes_first);
         // OPTIONAL rather than REQUIRED because there is no CA chain; `verify`
         // pins the fingerprint and the handshake is refused unless it ran.
         c.mbedtls_ssl_conf_authmode(&s.config, c.MBEDTLS_SSL_VERIFY_OPTIONAL);
@@ -189,6 +205,19 @@ pub const Session = struct {
     }
 
     /// The only identities accepted from the peer, taken from its SDP.
+    /// Call before the handshake starts.
+    pub fn preferCiphers(s: *Session, preference: CipherPreference) void {
+        c.mbedtls_ssl_conf_ciphersuites(&s.config, switch (preference) {
+            .aes_gcm => &aes_first,
+            .chacha20 => &chacha_first,
+        });
+    }
+
+    /// The negotiated cipher suite name, once connected.
+    pub fn cipherSuite(s: *const Session) []const u8 {
+        return std.mem.span(c.mbedtls_ssl_get_ciphersuite(&s.ssl) orelse return "");
+    }
+
     pub fn expectFingerprints(s: *Session, fingerprints: []const sdp.Fingerprint) void {
         s.expected_count = @intCast(@min(fingerprints.len, s.expected.len));
         @memcpy(s.expected[0..s.expected_count], fingerprints[0..s.expected_count]);

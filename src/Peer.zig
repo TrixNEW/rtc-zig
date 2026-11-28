@@ -52,6 +52,7 @@ pub const Config = struct {
     close_timeout_ms: u32 = 3_000,
     /// DTLS role taken when answering an offer with `a=setup:actpass`.
     answer_role: dtls.Role = .client,
+    dtls_cipher_preference: dtls.CipherPreference = .aes_gcm,
 };
 
 pub const Channel = packed struct(u32) {
@@ -112,6 +113,8 @@ pub const Stats = struct {
     bytes_received: u64,
     smoothed_rtt_ns: ?u64,
     congestion_window: usize,
+    /// Negotiated DTLS cipher suite, empty before the handshake completes.
+    cipher_suite: []const u8,
     bytes_in_flight: usize,
 };
 
@@ -341,6 +344,7 @@ pub fn setRemoteDescription(p: *Peer, now: u64, kind: DescriptionKind, text: []c
     if (!p.has_session) {
         try p.session.init(p.allocator, p.config.certificate, role, p.random(), p.dtlsMtu());
         p.has_session = true;
+        p.session.preferCiphers(p.config.dtls_cipher_preference);
         p.dtls_role = role;
         p.config.sctp.remote_port = remote.sctp_port;
         p.assignStreams();
@@ -929,6 +933,7 @@ pub fn stats(p: *const Peer) Stats {
         .bytes_received = p.bytes_received,
         .smoothed_rtt_ns = if (sender) |s| s.srtt else null,
         .congestion_window = if (sender) |s| s.cwnd else 0,
+        .cipher_suite = if (p.has_session and p.session.state == .connected) p.session.cipherSuite() else "",
         .bytes_in_flight = if (sender) |s| s.flight_size else 0,
     };
 }

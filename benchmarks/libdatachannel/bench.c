@@ -353,6 +353,24 @@ static void connect_many(int count) {
 	       (double)cpu / 1e6 / (double)count);
 }
 
+// One connection at a time, so each latency is measured alone and warm.
+static void connect_serial(int count) {
+	uint64_t *latency = calloc(count, sizeof *latency);
+	for (int i = 0; i < count; i++) {
+		Pair pair;
+		start_pair(&pair);
+		wait_ready(&pair, 1);
+		latency[i] = pair.ready_at - pair.started;
+		rtcDeletePeerConnection(pair.a.pc);
+		rtcDeletePeerConnection(pair.b.pc);
+	}
+	qsort(latency, count, sizeof *latency, compare);
+	printf("{\"implementation\":\"libdatachannel\",\"workload\":\"connect-serial\",\"connections\":%d,\"p50_ms\":%.3f,"
+	       "\"p99_ms\":%.3f,\"max_ms\":%.3f}\n",
+	       count, percentile(latency, count, 50) / 1000.0, percentile(latency, count, 99) / 1000.0,
+	       percentile(latency, count, 100) / 1000.0);
+}
+
 int main(int argc, char **argv) {
 	if (argc < 3) fail("usage: bench rtt|throughput|connect ...");
 	rtcInitLogger(RTC_LOG_ERROR, NULL);
@@ -360,6 +378,7 @@ int main(int argc, char **argv) {
 	else if (strcmp(argv[1], "throughput") == 0 && argc >= 4)
 		throughput(atoi(argv[2]), strtoull(argv[3], NULL, 10), argc < 5 || strcmp(argv[4], "reliable") == 0);
 	else if (strcmp(argv[1], "connect") == 0) connect_many(atoi(argv[2]));
+	else if (strcmp(argv[1], "connect-serial") == 0) connect_serial(atoi(argv[2]));
 	else fail("unknown workload");
 	// Exit without teardown: connection cleanup is not part of any measurement.
 	fflush(stdout);

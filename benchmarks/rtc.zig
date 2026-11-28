@@ -2,9 +2,13 @@
 //! thread, talk over loopback with full DTLS and SCTP. Workloads and output
 //! match benchmarks/libdatachannel and benchmarks/pion.
 //!
-//!     bench rtt <round trips>
-//!     bench throughput <message size> <seconds> [reliable|unreliable]
-//!     bench connect <connections>
+//!     bench [--chacha20] rtt <round trips>
+//!     bench [--chacha20] throughput <message size> <seconds> [reliable|unreliable]
+//!     bench [--chacha20] connect <connections>
+//!     bench [--chacha20] connect-serial <connections>
+//!
+//! `--chacha20` prefers ChaCha20-Poly1305, the suite unpatched libdatachannel
+//! negotiates with Mbed TLS's default order, for an equal-crypto comparison.
 
 const std = @import("std");
 const rtc = @import("rtc");
@@ -15,11 +19,52 @@ const ms = std.time.ns_per_ms;
 const s = std.time.ns_per_s;
 
 var output_io: Io = undefined;
+var implementation: []const u8 = "rtc-zig";
+var cipher_preference: rtc.dtls.CipherPreference = .aes_gcm;
+
+/// Counts allocations, to report allocations per delivered message.
+const Counting = struct {
+    child: std.mem.Allocator,
+    count: std.atomic.Value(u64) = .init(0),
+
+    fn allocator(c: *Counting) std.mem.Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        _ = c.count.fetchAdd(1, .monotonic);
+        return c.child.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        return c.child.rawResize(memory, alignment, len, ret);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        _ = c.count.fetchAdd(1, .monotonic);
+        return c.child.rawRemap(memory, alignment, len, ret);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const c: *Counting = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(memory, alignment, ret);
+    }
+};
+
+var counting: Counting = .{ .child = std.heap.smp_allocator };
 
 pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--chacha20")) {
+        implementation = "rtc-zig-chacha20";
+        cipher_preference = .chacha20;
+        args = args[1..];
+    }
     if (args.len < 3) return error.Usage;
-    const gpa = std.heap.smp_allocator;
+    const gpa = counting.allocator();
     const io = init.io;
     output_io = io;
 
@@ -38,6 +83,8 @@ pub fn main(init: std.process.Init) !void {
         try throughput(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10), try std.fmt.parseInt(u64, args[3], 10), reliable);
     } else if (std.mem.eql(u8, workload, "connect")) {
         try connect(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "connect-serial")) {
+        try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else return error.Usage;
 }
 
@@ -58,8 +105,14 @@ fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certi
 
     var description: [8192]u8 = undefined;
     for (0..count) |i| {
-        const ha = try a.runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .connect_timeout_ms = 120_000 }, .{ .dedicated_socket = true });
-        const hb = try b.runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .connect_timeout_ms = 120_000 }, .{});
+        const config: rtc.Peer.Config = .{
+            .certificate = certificate,
+            .seed = undefined,
+            .connect_timeout_ms = 120_000,
+            .dtls_cipher_preference = cipher_preference,
+        };
+        const ha = try a.runtime.createPeer(config, .{ .dedicated_socket = true });
+        const hb = try b.runtime.createPeer(config, .{});
         try a.peers.append(gpa, ha);
         try b.peers.append(gpa, hb);
         const pa = a.runtime.peer(ha).?;
@@ -185,6 +238,7 @@ fn rtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usi
     const cpu = process.cpuTime() - cpu_start;
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
     try report("rtt", .{
+        .cipher = peer.stats().cipher_suite,
         .count = count,
         .p50_us = percentile(samples, 50),
         .p95_us = percentile(samples, 95),
@@ -251,6 +305,7 @@ fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, siz
     @memset(message, 0x5a);
 
     const cpu_start = process.cpuTime();
+    const allocations_start = counting.count.load(.monotonic);
     const start = a.runtime.now();
     var sent: u64 = 0;
     while (a.runtime.now() - start < seconds * s) {
@@ -277,9 +332,11 @@ fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, siz
     thread.join();
     const cpu = process.cpuTime() - cpu_start;
 
+    const allocations = counting.count.load(.monotonic) - allocations_start;
     const received = counter.received.load(.monotonic);
     const elapsed = @as(f64, @floatFromInt(@max(counter.last_at - counter.first_at, 1))) / s;
     try report("throughput", .{
+        .cipher = peer.stats().cipher_suite,
         .size = size,
         .reliable = reliable,
         .sent = sent,
@@ -290,6 +347,7 @@ fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, siz
         .out_of_order = counter.out_of_order,
         .corrupt = counter.corrupt,
         .cpu_us_per_message = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(@max(received, 1))),
+        .allocations_per_message = @as(f64, @floatFromInt(allocations)) / @as(f64, @floatFromInt(@max(received, 1))),
     });
 }
 
@@ -329,15 +387,42 @@ fn connect(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count:
     });
 }
 
+/// Connects one pair at a time, so each latency is measured alone and warm.
+fn connectSerial(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+
+    const latency = try gpa.alloc(u64, count);
+    defer gpa.free(latency);
+    for (latency) |*l| {
+        const one = try establish(gpa, &a, &b, certificate, 1);
+        defer gpa.free(one);
+        l.* = one[0];
+        a.runtime.destroyPeer(a.peers.pop().?);
+        b.runtime.destroyPeer(b.peers.pop().?);
+        _ = a.channels.pop();
+    }
+    std.mem.sort(u64, latency, {}, std.sort.asc(u64));
+    try report("connect-serial", .{
+        .connections = count,
+        .p50_ms = percentile(latency, 50) / 1000.0,
+        .p99_ms = percentile(latency, 99) / 1000.0,
+        .max_ms = percentile(latency, 100) / 1000.0,
+    });
+}
+
 fn report(comptime workload: []const u8, values: anytype) !void {
     var buffer: [1024]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    try w.print("{{\"implementation\":\"rtc-zig\",\"workload\":\"{s}\"", .{workload});
+    try w.print("{{\"implementation\":\"{s}\",\"workload\":\"{s}\"", .{ implementation, workload });
     inline for (@typeInfo(@TypeOf(values)).@"struct".field_names) |name| {
         try w.print(",\"{s}\":", .{name});
         const value = @field(values, name);
         switch (@typeInfo(@TypeOf(value))) {
             .float, .comptime_float => try w.print("{d:.3}", .{value}),
+            .pointer => try w.print("\"{s}\"", .{value}),
             else => try w.print("{}", .{value}),
         }
     }

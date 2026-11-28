@@ -44,6 +44,8 @@ func main() {
 		throughput(atoi(os.Args[2]), atoi(os.Args[3]), reliable)
 	case "connect":
 		connect(atoi(os.Args[2]))
+	case "connect-serial":
+		connectSerial(atoi(os.Args[2]))
 	default:
 		fail("unknown workload")
 	}
@@ -298,4 +300,19 @@ func connect(count int) {
 	fmt.Printf("{\"implementation\":\"pion\",\"workload\":\"connect\",\"connections\":%d,\"total_ms\":%.3f,\"connections_per_second\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"rss_per_connection_kib\":%.3f,\"cpu_ms_per_connection\":%.3f}\n",
 		count, float64(total.Nanoseconds())/1e6, float64(count)/total.Seconds(), percentile(latency, 50)/1000, percentile(latency, 99)/1000,
 		growth/1024/float64(count*2), float64(cpu.Nanoseconds())/1e6/float64(count))
+}
+
+// connectSerial connects one pair at a time, so each latency is measured alone and warm.
+func connectSerial(count int) {
+	latency := make([]time.Duration, count)
+	for i := range latency {
+		p := newPair()
+		p.wait()
+		latency[i] = p.ready.Sub(p.started)
+		check(p.a.Close())
+		check(p.b.Close())
+	}
+	sort.Slice(latency, func(i, j int) bool { return latency[i] < latency[j] })
+	fmt.Printf("{\"implementation\":\"pion\",\"workload\":\"connect-serial\",\"connections\":%d,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f}\n",
+		count, percentile(latency, 50)/1000, percentile(latency, 99)/1000, percentile(latency, 100)/1000)
 }
