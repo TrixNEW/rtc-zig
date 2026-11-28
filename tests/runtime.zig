@@ -319,3 +319,59 @@ test "sharded runtimes share one port and keep each peer on its shard" {
     }
     try testing.expectEqual(@as(usize, count), echoed);
 }
+
+test "tasks posted from other threads run in order and wake the runtime" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var rt: rtc.Runtime = undefined;
+    try rt.init(testing.allocator, io, .{ .bind = .{ .ip4 = .loopback(0) } });
+    defer rt.deinit();
+
+    const Counter = struct {
+        task: rtc.Runtime.Task = .{ .run = run },
+        poster: usize,
+        sequence: usize,
+        last: *[4]usize,
+        done: *usize,
+        disorder: *usize,
+
+        fn run(task: *rtc.Runtime.Task, _: *rtc.Runtime) void {
+            const c: *@This() = @fieldParentPtr("task", task);
+            if (c.sequence != c.last[c.poster]) c.disorder.* += 1;
+            c.last[c.poster] = c.sequence + 1;
+            c.done.* += 1;
+        }
+    };
+    const per_thread = 500;
+    var last: [4]usize = @splat(0);
+    var done: usize = 0;
+    var disorder: usize = 0;
+    const counters = try testing.allocator.alloc(Counter, 4 * per_thread);
+    defer testing.allocator.free(counters);
+    for (counters, 0..) |*c, i| c.* = .{
+        .poster = i / per_thread,
+        .sequence = i % per_thread,
+        .last = &last,
+        .done = &done,
+        .disorder = &disorder,
+    };
+
+    const Poster = struct {
+        fn run(runtime: *rtc.Runtime, batch: []Counter, poster_io: std.Io) void {
+            for (batch, 0..) |*c, i| {
+                runtime.post(&c.task);
+                if (i % 100 == 0) poster_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+        }
+    };
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Poster.run, .{ &rt, counters[i * per_thread ..][0..per_thread], io });
+    defer for (threads) |t| t.join();
+
+    // A long timeout: without wakeups this would take minutes.
+    const start = rt.now();
+    while (done < counters.len) try rt.poll(60 * std.time.ns_per_s);
+    try testing.expect(rt.now() - start < 10 * std.time.ns_per_s);
+    try testing.expectEqual(@as(usize, 0), disorder);
+}

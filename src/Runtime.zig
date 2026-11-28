@@ -12,7 +12,8 @@
 //! address.
 //!
 //! Threading: a runtime and its peers belong to the thread that calls `poll`.
-//! Only `wake` may be called from other threads.
+//! Other threads reach them through `post`, which runs a task on that thread,
+//! and `wake`; nothing else is thread-safe.
 //!
 //! For more cores on Linux, `initShards` sets up one runtime per thread on
 //! a single shared port. The kernel steers each STUN message to the shard
@@ -123,6 +124,14 @@ const Slot = struct {
     unconnectable: ?IpAddress = null,
 };
 
+/// Work for the runtime's thread, posted from any thread. The poster owns
+/// the memory and keeps it alive until `run` is called; from then on it is
+/// the poster's again, and `run` may free or reuse it.
+pub const Task = struct {
+    run: *const fn (task: *Task, rt: *Runtime) void,
+    next: ?*Task = null,
+};
+
 pub const PeerOptions = struct {
     /// Gives the peer its own socket instead of the shared one.
     dedicated_socket: bool = false,
@@ -169,6 +178,8 @@ events_overflow: bool = false,
 /// A timer could not be pushed for lack of memory; every peer is
 /// rescheduled at the next poll, which wakes up soon to do it.
 timer_retry: bool = false,
+/// Tasks posted from other threads, newest first.
+inbox: std.atomic.Value(?*Task) = .init(null),
 
 outgoing_endpoint: ?*Endpoint = null,
 outgoing: [batch_size]udp.Outgoing = undefined,
@@ -229,7 +240,10 @@ pub fn initShards(shards: []Runtime, allocator: Allocator, io: Io, config: Confi
     if (builtin.os.tag == .linux) try shards[0].shared.socket.steer(@intCast(shards.len));
 }
 
+/// Runs tasks still pending, so no poster waits forever, then frees
+/// everything. Nothing may be posted once this has started.
 pub fn deinit(rt: *Runtime) void {
+    rt.runTasks();
     for (rt.slots.items) |*slot| {
         if (slot.peer) |p| p.destroy();
         slot.routes.deinit(rt.allocator);
@@ -416,9 +430,39 @@ pub fn wake(rt: *Runtime) void {
     rt.poller.wake(rt.io);
 }
 
+/// Runs `task` on the runtime's thread during a `poll`, waking it if it is
+/// waiting. Thread-safe and lock-free; tasks run in the order posted, and a
+/// burst of posts costs one wakeup.
+pub fn post(rt: *Runtime, task: *Task) void {
+    var head = rt.inbox.load(.monotonic);
+    while (true) {
+        task.next = head;
+        head = rt.inbox.cmpxchgWeak(head, task, .release, .monotonic) orelse break;
+    }
+    // Only the post that finds the inbox empty has to wake; later ones are
+    // picked up by the same drain.
+    if (head == null) rt.wake();
+}
+
+fn runTasks(rt: *Runtime) void {
+    var stack = rt.inbox.swap(null, .acquire);
+    var queue: ?*Task = null;
+    while (stack) |task| {
+        stack = task.next;
+        task.next = queue;
+        queue = task;
+    }
+    while (queue) |task| {
+        // Read before running: the task may be freed or posted again by `run`.
+        queue = task.next;
+        task.run(task, rt);
+    }
+}
+
 /// Sends pending output, waits up to `timeout_ns` (or until the next timer)
 /// for datagrams, processes them and any due timers, and sends the results.
 pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
+    rt.runTasks();
     if (rt.timer_retry) {
         rt.timer_retry = false;
         for (rt.slots.items, 0..) |slot, index| {
@@ -432,12 +476,14 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
     if (rt.nextTimer()) |at| deadline = if (deadline) |d| @min(d, at) else at;
     if (rt.timer_retry) deadline = @min(deadline orelse std.math.maxInt(u64), current + 10 * std.time.ns_per_ms);
 
-    const wait: ?u64 = if (deadline) |d| d -| current else null;
+    var wait: ?u64 = if (deadline) |d| d -| current else null;
+    if (rt.inbox.load(.monotonic) != null) wait = 0;
     var ready: [64]usize = undefined;
     const count = rt.poller.wait(wait, &ready);
-    // Endpoints are only removed while flushing, so every token is still live.
+    // Endpoints are only removed outside this loop, so every token is still live.
     for (ready[0..count]) |token| try rt.receiveFrom(@ptrFromInt(token), 0);
 
+    rt.runTasks();
     current = rt.now();
     rt.fireTimers(current);
     try rt.flush();
