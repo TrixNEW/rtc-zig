@@ -13,6 +13,11 @@
 #define MBEDTLS_AESNI_C
 #define MBEDTLS_AESCE_C
 #define MBEDTLS_GCM_C
+/* Set by build.zig when the target has AES and carry-less multiply
+ * instructions; gcm.zig then takes over. */
+#if defined(RTC_FAST_GCM)
+#define MBEDTLS_GCM_ALT
+#endif
 #define MBEDTLS_CHACHA20_C
 #define MBEDTLS_POLY1305_C
 #define MBEDTLS_CHACHAPOLY_C

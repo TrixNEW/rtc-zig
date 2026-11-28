@@ -15,11 +15,11 @@ pub fn build(b: *std.Build) void {
     });
     rtc.addImport("mbedtls", mbedtls.bindings);
     rtc.linkLibrary(mbedtls.library);
-    rtc.linkLibrary(mbedtls.ecc);
+    rtc.linkLibrary(mbedtls.crypto);
 
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mbedtls.ecc_tests })).step);
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mbedtls.crypto_tests })).step);
 
     const integration = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
@@ -74,10 +74,21 @@ fn executable(
 
 const Mbedtls = struct {
     library: *std.Build.Step.Compile,
-    ecc: *std.Build.Step.Compile,
+    crypto: *std.Build.Step.Compile,
     bindings: *std.Build.Module,
-    ecc_tests: *std.Build.Module,
+    crypto_tests: *std.Build.Module,
 };
+
+/// Whether Zig's AES-GCM, which is only fast with hardware AES and
+/// carry-less multiplication, should replace Mbed TLS's. Mbed TLS detects
+/// AES-NI at run time instead, which suits builds for a baseline CPU.
+fn hasFastGcm(target: std.Target) bool {
+    return switch (target.cpu.arch) {
+        .x86_64 => target.cpu.has(.x86, .aes) and target.cpu.has(.x86, .pclmul),
+        .aarch64 => target.cpu.has(.aarch64, .aes),
+        else => false,
+    };
+}
 
 fn buildMbedtls(
     b: *std.Build,
@@ -96,9 +107,11 @@ fn buildMbedtls(
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
+    const fast_gcm = hasFastGcm(target.result);
     module.addIncludePath(upstream.path("include"));
     module.addIncludePath(config);
     module.addCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
+    if (fast_gcm) module.addCMacro("RTC_FAST_GCM", "1");
     module.addCSourceFiles(.{
         .root = upstream.path("library"),
         .files = &mbedtls_sources,
@@ -120,31 +133,36 @@ fn buildMbedtls(
     translate.addIncludePath(upstream.path("include"));
     translate.addIncludePath(config);
     translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
+    if (fast_gcm) translate.defineCMacro("RTC_FAST_GCM", "1");
 
     const bindings = translate.createModule();
+    const options = b.addOptions();
+    options.addOption(bool, "fast_gcm", fast_gcm);
 
-    // The ECDH and ECDSA that the config's *_ALT macros take out of Mbed TLS.
-    const ecc = b.createModule(.{
-        .root_source_file = b.path("src/dtls/ecc.zig"),
+    // What the config's *_ALT macros take out of Mbed TLS.
+    const crypto = b.createModule(.{
+        .root_source_file = b.path("src/dtls/crypto.zig"),
         .target = target,
         .optimize = crypto_optimize,
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
-    ecc.addImport("mbedtls", bindings);
-    const ecc_library = b.addLibrary(.{ .name = "rtc-ecc", .root_module = ecc, .linkage = .static });
+    crypto.addImport("mbedtls", bindings);
+    crypto.addOptions("options", options);
+    const crypto_library = b.addLibrary(.{ .name = "rtc-crypto", .root_module = crypto, .linkage = .static });
 
-    const ecc_tests = b.createModule(.{
-        .root_source_file = b.path("src/dtls/ecc.zig"),
+    const crypto_tests = b.createModule(.{
+        .root_source_file = b.path("src/dtls/crypto.zig"),
         .target = target,
         .optimize = crypto_optimize,
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
-    ecc_tests.addImport("mbedtls", bindings);
-    ecc_tests.linkLibrary(library);
+    crypto_tests.addImport("mbedtls", bindings);
+    crypto_tests.addOptions("options", options);
+    crypto_tests.linkLibrary(library);
 
-    return .{ .library = library, .ecc = ecc_library, .bindings = bindings, .ecc_tests = ecc_tests };
+    return .{ .library = library, .crypto = crypto_library, .bindings = bindings, .crypto_tests = crypto_tests };
 }
 
 const mbedtls_sources = [_][]const u8{
