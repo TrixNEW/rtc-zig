@@ -10,9 +10,9 @@ section with ICE, DTLS 1.2, and SCTP. There is no RTP, SRTP, or media.
 | STUN (RFC 8489) | MESSAGE-INTEGRITY (HMAC-SHA1), FINGERPRINT, XOR addresses | MESSAGE-INTEGRITY-SHA256, SASLprep of long-term passwords |
 | TURN (RFC 8656) | UDP allocations with long-term credentials, nonce refresh, permissions, ChannelBind and ChannelData, refreshes, deallocation | TCP and TLS transports to the server |
 | SDP (RFC 8866, 9429) | Offers and answers with candidates, `max-message-size`, `sctp-port`, legacy `DTLS/SCTP` and `a=sctpmap`, rejection of unsupported media sections | Renegotiation that changes DTLS roles |
-| DTLS (RFC 6347) | Mbed TLS 3.6.7, both roles, ECDHE-ECDSA and ECDHE-RSA with AES-GCM and ChaCha20-Poly1305, extended master secret, anti-replay, MTU-sized flights, retransmission on the caller's clock, close_notify | DTLS 1.3, HelloVerifyRequest cookies, renegotiation |
+| DTLS (RFC 6347) | Mbed TLS 3.6.7, both roles, ECDHE-ECDSA and ECDHE-RSA with AES-GCM and ChaCha20-Poly1305, X25519, P-256 and P-384 key exchange, extended master secret, anti-replay, MTU-sized flights, retransmission on the caller's clock, close_notify | DTLS 1.3, HelloVerifyRequest cookies, renegotiation |
 | Fingerprints (RFC 8122) | SHA-1, SHA-224, SHA-256, SHA-384, SHA-512; the peer's leaf certificate must match one | |
-| SCTP (RFC 9260, 8261) | Native: simultaneous open, cookies with collision handling, SACK with gap blocks and duplicates, delayed acknowledgements, RTO estimation, fast retransmit and recovery, congestion and flow control, zero-window probing, fragmentation, heartbeats, graceful shutdown and abort, CRC32C | Multihoming, I-DATA (RFC 8260), zero checksum (RFC 9653), restarts (a restart closes the association), adding streams |
+| SCTP (RFC 9260, 8261) | Native: simultaneous open, cookies with collision handling, SACK with gap blocks and duplicates, delayed acknowledgements, RTO estimation, fast retransmit and recovery, congestion and flow control, zero-window probing, fragmentation, heartbeats, graceful shutdown and abort, CRC32C, zero checksums over DTLS (RFC 9653) when the peer announces them | Multihoming, I-DATA (RFC 8260), restarts (a restart closes the association), adding streams |
 | PR-SCTP (RFC 3758) | FORWARD-TSN, retransmission-count and lifetime policies | |
 | Stream reset (RFC 6525) | Outgoing reset requests and responses, deferred incoming resets, in-progress results | Incoming SSN reset requests (answered with Denied), SSN/TSN reset |
 | DCEP (RFC 8832) | OPEN and ACK, ordered delivery before the ACK, stream parity by DTLS role, negotiated channels, all channel types, empty messages (RFC 8831) | |
@@ -47,17 +47,31 @@ and Bedrock's own configuration were not exercised.
   port with I-DATA, but it requires Zig 0.17.1, has no published interop
   results, and allocates differently from what this stack needs.
 - **Mbed TLS for DTLS.** It is the backend nethernet-zig already ships, builds
-  with Zig's C compiler on every target, and keeps cryptography in an audited
+  with Zig's C compiler on every target, and keeps the protocol in an audited
   library. Its entropy modules are left out; randomness comes from the
-  caller's CSPRNG.
+  caller's CSPRNG. Its generic bignum ECDH and ECDSA are replaced through the
+  `*_ALT` hooks by Zig's constant-time P-256, P-384, and X25519, which cut a
+  handshake's CPU time more than three times. On CPUs with AES and carry-less
+  multiply instructions (decided at build time) AES-GCM is Zig's as well,
+  about twice as fast per record as Mbed TLS's.
 - **Shared socket.** Many peers share one UDP socket. STUN requests are routed
   by ICE ufrag and responses by transaction ID; an address becomes a route only
   after the peer's own check to it was answered, and a live peer's route is
   never taken over. Outbound connections that may share a remote address with
   another peer should use `dedicated_socket`.
-- **Linux I/O.** Sockets are non-blocking and driven by `poll`, `recvmmsg`, and
-  `sendmmsg`. Windows uses Winsock with `WSAPoll`; other POSIX systems use
-  std.Io.
+- **Shards.** On Linux, `Runtime.initShards` runs several single-threaded
+  runtimes on one `SO_REUSEPORT` port. A classic BPF program steers each STUN
+  message to the shard named by the first byte of our transaction ID or the
+  first character of our ufrag. Once a peer's path is verified it gets a socket
+  connected to the remote on the same port, and the kernel delivers the rest
+  of its traffic to that socket. Shards share nothing, so there is no locking
+  or cross-thread forwarding on the data path.
+- **Threads.** A runtime and its peers belong to the thread that polls it.
+  Other threads use `Runtime.post`, a lock-free queue of caller-owned tasks
+  that run on the runtime's thread, with one wakeup per burst.
+- **Linux I/O.** Sockets are non-blocking and driven by `epoll`, `recvmmsg`,
+  and `sendmmsg`, with an eventfd for wakeups. Windows uses Winsock with
+  `WSAPoll`; other POSIX systems use std.Io.
 
 ## Limitations
 
@@ -65,19 +79,23 @@ and Bedrock's own configuration were not exercised.
   since there is no I-DATA; RFC 8831 suggests keeping messages under 16 KiB
   for that reason.
 - ICE-lite agents never check, so an authenticated request is all that
-  validates an address, and on a shared socket the first one to arrive from an
-  address keeps the route. Do not combine ICE-lite with a shared socket when
-  clients are untrusted.
+  validates an address. `Runtime` refuses ICE-lite peers on the shared socket,
+  and a lite agent never moves its first selected path.
 - Mbed TLS allocates through libc, outside the allocator given to `Peer`.
-- Each runtime binds its own port; there is no `SO_REUSEPORT` sharding, so
-  one runtime per core means one port per core.
-- Connection setup costs about 2 ms of ECDHE and ECDSA per side on the
-  runtime's thread, which bounds the setup rate of a single runtime.
+- Shards need Linux; elsewhere, run one runtime per port. Each sharded peer
+  holds one extra file descriptor for its connected socket. A sharded peer
+  that answers with `answer_role = .server` may wait for one DTLS
+  retransmission when the remote's ClientHello beats our own connectivity
+  check.
 - Host addresses must be configured or are taken from the bind address; the
   runtime does not enumerate interfaces.
+- Chromium does not announce RFC 9653 zero checksums, so they only apply
+  between rtc-zig peers or with Pion when enabled.
 - Tested on Windows 11 and Linux (WSL2, Ubuntu 24.04) on x86_64; macOS is
   untested.
-- Verification so far: unit and simulation tests in Debug, ReleaseSafe, and
-  ReleaseFast, deterministic mutational fuzzing, allocation-failure tests, and
-  the interop runs above. Not yet done: sanitizers or race detection,
-  coverage-guided fuzzing, long soak runs, and any run of the CI workflow.
+- Verification: unit and simulation tests in Debug, ReleaseSafe, and
+  ReleaseFast on both systems, ThreadSanitizer on Linux (Mbed TLS included),
+  deterministic mutational fuzzing, allocation-failure tests, the interop runs
+  above, and a two-hour soak (50 connections, one replaced per second, mixed
+  traffic; no loss and flat memory). Not yet done: coverage-guided fuzzing,
+  memory sanitizers, and any run of the CI workflow.
