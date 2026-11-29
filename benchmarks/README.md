@@ -225,3 +225,12 @@ messages with none lost, reordered, or corrupted, no connection failures;
 RSS 10.5 to 10.8 MiB and live Zig allocations 4.8 to 5.1 MiB over the run,
 flat after the first 30 minutes as the bounded transaction table fills
 (`results/benchmark-host-20261128-192437-soak.jsonl`).
+
+`soak 3600 50` at commit 5b2151e: 3597 connections replaced, 8.8 million
+reliable messages with none lost, reordered, or corrupted, no failures; RSS
+10.7 to 10.9 MiB, flat after 40 minutes, live Zig allocations flat at 2.5 MiB
+after 30 (`results/benchmark-host-20261129-soak-3600.jsonl`). An earlier
+`soak 1800 50` on the same commit saw RSS step from 9.2 to 17.9 MiB in its
+last five minutes while live Zig and libc allocations stayed flat
+(`results/benchmark-host-20261128-190036-soak.jsonl`); the cause was not found and
+the longer run did not repeat it.
