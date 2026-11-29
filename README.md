@@ -39,38 +39,48 @@ while (true) {
 ```
 
 `examples/server.zig` and `examples/client.zig` are a complete echo pair:
-`zig build example-server` and `zig build example-client`. Callers with their
-own event loop drive `rtc.Peer` directly; its header documents ownership,
-threading, backpressure, and failure semantics.
+`zig build example-server` and `zig build example-client`. Other threads drive
+a runtime through `Runtime.post`. Callers with their own event loop drive
+`rtc.Peer` directly; its header documents ownership, threading,
+backpressure, and failure semantics.
 
 ## Performance
 
-Each implementation talking to itself over loopback with full DTLS and SCTP.
-Linux (WSL2), Ryzen 5 5500, medians of 3 runs. libdatachannel is v0.24.5
-unpatched on Mbed TLS 3.6.7, Pion is webrtc v4.2.26.
+Each implementation talking to itself over loopback with full DTLS and SCTP,
+Linux (WSL2), Ryzen 5 5500, medians of 3 runs. rtc-zig is shown with a
+CRC32c on every packet, as the others use with themselves; libdatachannel is
+v0.24.5 unpatched on Mbed TLS 3.6.7, Pion is webrtc v4.2.26.
 
 | Workload | rtc-zig | libdatachannel | Pion |
 | --- | ---: | ---: | ---: |
-| Round trip, 64 B, p50 / p99 (Âµs) | 97 / 142 | 328 / 413 | 155 / 318 |
-| Reliable 64 B messages (per s) | 585 k | 33 k | 346 k |
-| Reliable 1 KiB (MiB/s) | 104 | 23 | 48 |
-| Reliable 64 KiB (MiB/s) | 106 | 33 | 54 |
-| CPU per 1 KiB message (Âµs) | 14 | 127 | 87 |
-| One connection, fresh process (ms) | 4.6 | 9.6 | 4.5 |
-| 500 concurrent connections (ms) | 2160 | 1249 | 400 |
-| Memory per peer at 500 connections (KiB) | 39 | 215 | 241 |
+| Round trip, 64 B, p50 / p99 (µs) | 91 / 136 | 325 / 423 | 158 / 332 |
+| Reliable 64 B messages (per s) | 1304 k | 21 k | 485 k |
+| Reliable 1 KiB (MiB/s) | 139 | 21 | 47 |
+| Reliable 64 KiB (MiB/s) | 146 | 30 | 53 |
+| CPU per 1 KiB message (µs) | 11 | 140 | 84 |
+| One connection, fresh process (ms) | 2.1 | 8.8 | 4.0 |
+| 500 concurrent connections (ms) | 326 | 1168 | 350 |
+| Memory per peer at 500 connections (KiB) | 36 | 216 | 234 |
 
-rtc-zig and Pion negotiate AES-128-GCM; unpatched libdatachannel picks
-ChaCha20-Poly1305; rtc-zig forced to ChaCha20 gives the same picture. Concurrent
-setup runs on one thread per runtime, so it scales with runtimes, not cores. Methodology, all
-workloads, and raw results are in [benchmarks](benchmarks/README.md).
+rtc-zig and Pion negotiate AES-128-GCM, unpatched libdatachannel
+ChaCha20-Poly1305; rtc-zig on ChaCha20 is within 20% of the rtc-zig column.
+Every rtc-zig row here runs one runtime per side. Methodology, every
+workload, shard and head-of-line results, the comparison with the previous
+version, and raw data are in [benchmarks](benchmarks/README.md).
 
 ## Status
 
 Interoperates with Pion, libdatachannel, and Chromium in both roles
-(`zig build interop`). Protocol coverage, interop details, and limitations are
-in [docs/protocol.md](docs/protocol.md). Not yet tested against vanilla
-Minecraft Bedrock clients or in production.
+(`zig build interop`). Tested on Windows 11 and Linux on x86_64. Protocol
+coverage, design, and limitations are in [docs/protocol.md](docs/protocol.md).
+The main ones:
+
+- No SCTP message interleaving (RFC 8260): a small message waits behind a
+  large one on the same connection, about 5 ms behind 256 KiB messages.
+- DTLS 1.2 only. Mbed TLS allocates through libc, not the `Peer` allocator.
+- Several cores on one port (`Runtime.initShards`) need Linux.
+- Not yet tested against vanilla Minecraft Bedrock clients, on macOS, or in
+  production, and the CI workflow has not run.
 
 ## License
 

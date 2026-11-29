@@ -77,10 +77,12 @@ and Bedrock's own configuration were not exercised.
 
 - Messages larger than one packet occupy the association until fully sent,
   since there is no I-DATA; RFC 8831 suggests keeping messages under 16 KiB
-  for that reason.
+  for that reason. A 64-byte message waits about 5 ms behind 256 KiB ones
+  (`hol` benchmark).
 - ICE-lite agents never check, so an authenticated request is all that
   validates an address. `Runtime` refuses ICE-lite peers on the shared socket,
-  and a lite agent never moves its first selected path.
+  and a lite agent keeps its first selected path, moving only once after an
+  ICE restart.
 - Mbed TLS allocates through libc, outside the allocator given to `Peer`.
 - Shards need Linux; elsewhere, run one runtime per port. Each sharded peer
   holds one extra file descriptor for its connected socket. A sharded peer
