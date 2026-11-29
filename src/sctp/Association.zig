@@ -99,6 +99,7 @@ allocator: Allocator,
 random: std.Random,
 config: Config,
 state: State = .closed,
+close_reason: ?CloseReason = null,
 now: u64 = 0,
 mtu: usize,
 secret: [32]u8,
@@ -123,6 +124,7 @@ control_attempts: u8 = 0,
 cookie_echo: ?[]u8 = null,
 control_due: bool = false,
 error_count: u8 = 0,
+sack_since_t3: bool = false,
 
 sack_needed: bool = false,
 sack_at: ?u64 = null,
@@ -194,13 +196,24 @@ pub fn isClosed(a: *const Association) bool {
     return a.state == .closed and a.local_tag != 0;
 }
 
+pub fn hasEvents(a: *const Association) bool {
+    return a.event_head < a.events.items.len;
+}
+
 fn emit(a: *Association, event: Event) void {
     a.events.append(a.allocator, .{ .event = event }) catch {};
 }
 
-pub fn pollEvent(a: *Association) ?Event {
+/// With `deliver_messages` false, events stop at the first undelivered
+/// message so nothing behind it is reordered; the message keeps counting
+/// against the receive window, which throttles the remote.
+pub fn pollEvent(a: *Association, deliver_messages: bool) ?Event {
     while (a.event_head < a.events.items.len) {
         const entry = a.events.items[a.event_head];
+        if (entry == .message and !deliver_messages) {
+            if (a.sender) |*sender| if (sender.low_events.pop()) |stream| return .{ .buffered_amount_low = stream };
+            return null;
+        }
         a.event_head += 1;
         switch (entry) {
             .event => |event| return event,
@@ -522,6 +535,7 @@ fn handleSack(a: *Association, c: chunk.Chunk) void {
     const sack = chunk.Sack.parse(c) catch return a.protocolError();
     const progressed = sender.onSack(a.now, &sack) catch return a.protocolError();
     if (progressed) a.error_count = 0;
+    a.sack_since_t3 = true;
     a.afterAck();
 }
 
@@ -758,9 +772,9 @@ fn protocolError(a: *Association) void {
 }
 
 fn close(a: *Association, reason: CloseReason) void {
-    if (a.state == .closed and a.local_tag == 0) return;
     if (a.state == .closed) return;
     a.state = .closed;
+    a.close_reason = reason;
     a.control_at = null;
     a.sack_at = null;
     a.heartbeat_at = null;
@@ -847,10 +861,16 @@ pub fn handleTimeout(a: *Association, now: u64) void {
     if (a.sender) |*sender| {
         sender.expire(now);
         if (sender.t3_at) |at| if (now >= at) {
-            a.error_count +|= 1;
-            if (a.error_count > a.config.max_retransmits) {
-                a.fail(.timeout);
-                return;
+            // A receiver that keeps acknowledging may hold its window shut
+            // indefinitely, so lost window probes are not errors (RFC 9260 section 6.1).
+            const probing = sender.probingZeroWindow() and a.sack_since_t3;
+            a.sack_since_t3 = false;
+            if (!probing) {
+                a.error_count +|= 1;
+                if (a.error_count > a.config.max_retransmits) {
+                    a.fail(.timeout);
+                    return;
+                }
             }
             sender.onT3(now);
         };

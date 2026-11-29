@@ -17,6 +17,13 @@
 //! - Events must be drained: undelivered messages count against the SCTP
 //!   receive window, and DCEP and stream resets are acted on as they are polled.
 //!
+//! Receiving:
+//! - `pauseReceive` stops `pollEvent` at the next undelivered message. ICE,
+//!   DTLS, SCTP acknowledgments, retransmissions, and timers carry on; the
+//!   held messages fill the receive window, which stops the remote sending
+//!   more. Events queued behind a held message wait with it, so nothing is
+//!   reordered. Pausing is per peer: SCTP has one window per association.
+//!
 //! Sending and backpressure:
 //! - `send` succeeding means the message is queued, not delivered. Reliable
 //!   messages are retransmitted until acknowledged or the association fails.
@@ -30,9 +37,10 @@
 //! - `close` lets queued data out, then shuts SCTP and DTLS down; `abort`
 //!   sends ABORT and close_notify immediately. Both are idempotent.
 //! - ICE, DTLS, or SCTP failure, and `connect_timeout_ms` passing, end the
-//!   peer with one `closed` event carrying the reason; `channel_closed` is
-//!   emitted for every open channel first. After that the peer only drains
-//!   what is already queued.
+//!   peer. `getState` changes at once; `pollEvent` first delivers every
+//!   message already received, then `channel_closed` for each open channel,
+//!   then one `closed` carrying the reason. A paused peer holds these back
+//!   until it is resumed.
 //!
 //! Security: the remote is authenticated only by the DTLS fingerprint in its
 //! description. The application must make sure that description reached it
@@ -195,9 +203,10 @@ events: std.ArrayList(Event) = .empty,
 event_head: usize = 0,
 
 early: ?*Early = null,
-/// A `closed` event that could not be queued for lack of memory, reported
-/// by `pollEvent` once the queue is empty.
-lost_close: ?CloseReason = null,
+/// Set when the peer ends; reported by `pollEvent` after everything else.
+close_reason: ?CloseReason = null,
+close_reported: bool = false,
+receive_paused: bool = false,
 connect_deadline: ?u64 = null,
 close_deadline: ?u64 = null,
 plain: [net.max_datagram]u8 = undefined,
@@ -251,11 +260,23 @@ fn random(p: *Peer) std.Random {
 }
 
 fn emit(p: *Peer, event: Event) void {
-    p.events.append(p.allocator, event) catch switch (event) {
-        .closed => |reason| p.lost_close = reason,
-        else => {},
-    };
+    p.events.append(p.allocator, event) catch {};
     p.markDirty();
+}
+
+/// Holds back incoming messages; see the file documentation.
+pub fn pauseReceive(p: *Peer) void {
+    p.receive_paused = true;
+}
+
+pub fn resumeReceive(p: *Peer) void {
+    if (!p.receive_paused) return;
+    p.receive_paused = false;
+    p.markDirty();
+}
+
+pub fn isReceivePaused(p: *const Peer) bool {
+    return p.receive_paused;
 }
 
 /// Records that the driver must poll this peer again.
@@ -496,7 +517,20 @@ fn replayEarly(p: *Peer, now: u64) void {
     p.dispatch(now, early.socket, early.relay, early.from, early.bytes[0..early.len]);
 }
 
+/// Ends the peer as soon as SCTP closes, even while a paused receive holds
+/// the association's own `closed` event back.
+fn checkAssociation(p: *Peer) void {
+    if (!p.has_association) return;
+    const reason = p.association.close_reason orelse return;
+    if (p.state == .closing or reason == .shutdown) {
+        p.finish(.closed);
+    } else {
+        p.fail(.sctp_failed);
+    }
+}
+
 fn advance(p: *Peer, now: u64) void {
+    p.checkAssociation();
     while (p.agent.pollEvent()) |event| switch (event) {
         .candidate => |c| p.emit(.{ .candidate = c }),
         .gathering_complete => p.emit(.gathering_complete),
@@ -605,16 +639,13 @@ pub fn pollEvent(p: *Peer) ?Event {
         }
         p.events.clearRetainingCapacity();
         p.event_head = 0;
-        if (p.lost_close) |reason| {
-            p.lost_close = null;
-            return .{ .closed = reason };
-        }
-        if (!p.has_association) return null;
+        if (!p.has_association) return p.pollClose();
 
-        const event = p.association.pollEvent() orelse {
+        const event = p.association.pollEvent(!p.receive_paused) orelse {
             // Draining messages can reopen the receive window, which the remote should hear about.
             if (p.association.wantsToSend()) p.markDirty();
-            return null;
+            if (p.association.hasEvents()) return null;
+            return p.pollClose();
         };
         switch (event) {
             .established => {
@@ -629,15 +660,23 @@ pub fn pollEvent(p: *Peer) ?Event {
             .buffered_amount_low => |stream| if (p.streams.get(stream)) |index| {
                 p.emit(.{ .buffered_amount_low = p.handleOf(index) });
             },
-            .closed => |reason| {
-                if (p.state == .closing or reason == .shutdown) {
-                    p.finish(.closed);
-                } else {
-                    p.fail(.sctp_failed);
-                }
-            },
+            .closed => p.checkAssociation(),
         }
     }
+}
+
+/// Once the peer has ended and everything before it is delivered, reports
+/// each open channel as closed and then the peer itself.
+fn pollClose(p: *Peer) ?Event {
+    const reason = p.close_reason orelse return null;
+    if (p.close_reported) return null;
+    for (p.channels.items, 0..) |*slot, i| {
+        if (!slot.used or (slot.state != .open and slot.state != .closing)) continue;
+        slot.state = .closed;
+        return .{ .channel_closed = p.handleOf(@intCast(i)) };
+    }
+    p.close_reported = true;
+    return .{ .closed = reason };
 }
 
 fn handleOf(p: *const Peer, index: u16) Channel {
@@ -954,14 +993,16 @@ fn fail(p: *Peer, reason: CloseReason) void {
     if (p.has_association) p.association.abort();
     p.shutdownTransport();
     p.state = .failed;
-    p.emit(.{ .closed = reason });
+    p.close_reason = reason;
+    p.markDirty();
 }
 
 fn finish(p: *Peer, reason: CloseReason) void {
     if (p.state == .closed or p.state == .failed) return;
     p.shutdownTransport();
     p.state = .closed;
-    p.emit(.{ .closed = reason });
+    p.close_reason = reason;
+    p.markDirty();
 }
 
 fn shutdownTransport(p: *Peer) void {
@@ -987,9 +1028,6 @@ fn shutdownTransport(p: *Peer) void {
     p.agent.close(&p.outbox);
     p.close_deadline = null;
     p.connect_deadline = null;
-    for (p.channels.items, 0..) |slot, i| {
-        if (slot.used and (slot.state == .open or slot.state == .closing)) p.emit(.{ .channel_closed = p.handleOf(@intCast(i)) });
-    }
 }
 
 fn pollTransmitForClose(p: *Peer, buffer: []u8) bool {

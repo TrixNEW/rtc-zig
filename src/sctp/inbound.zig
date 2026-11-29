@@ -14,6 +14,9 @@ const atOrBefore = chunk.atOrBefore;
 const max_tsn_window = 1 << 16;
 const max_ranges = 128;
 const max_duplicates = 16;
+/// Roughly what an undelivered message costs beyond its payload: its ready
+/// entry and the association's event slot.
+pub const message_overhead = 64;
 
 const Range = struct { start: u32, end: u32 };
 
@@ -129,10 +132,15 @@ pub const Receiver = struct {
         r.assembly.deinit(r.allocator);
     }
 
+    /// Bytes charged against the window. Undelivered messages cost a fixed
+    /// overhead each, so tiny messages cannot pile up by the million.
+    fn used(r: *const Receiver) usize {
+        return r.held + r.ready_bytes.items.len + r.ready.items.len * message_overhead;
+    }
+
     /// Advertised receive window.
     pub fn window(r: *const Receiver) u32 {
-        const used = r.held + r.ready_bytes.items.len;
-        return @intCast(@min(r.limit -| used, std.math.maxInt(u32)));
+        return @intCast(@min(r.limit -| r.used(), std.math.maxInt(u32)));
     }
 
     pub fn hasGaps(r: *const Receiver) bool {
@@ -228,7 +236,7 @@ pub const Receiver = struct {
         // cumulative ack is taken, so delivery can always make progress.
         if (r.window() < data.payload.len) {
             if (tsn != r.cumulative_tsn +% 1) return .dropped;
-            if (r.held + r.ready_bytes.items.len + data.payload.len > r.hardLimit()) return .dropped;
+            if (r.used() + data.payload.len > r.hardLimit()) return .dropped;
         }
         // Checked before the TSN is recorded: once acknowledged, data must not be dropped.
         if (!r.hasRoomFor(data)) return .dropped;
@@ -819,6 +827,19 @@ test "a large message completes once a slow application drains" {
     while (r.pollDelivery()) |d| last = d;
     try testing.expectEqual(count * fragment.len, last.?.data.len);
     try testing.expect(drained);
+}
+
+test "undelivered tiny messages are charged an overhead each" {
+    const limit = 64 * 1024;
+    var r = Receiver.init(testing.allocator, 1, limit);
+    defer r.deinit();
+    var tsn: u32 = 1;
+    var accepted: usize = 0;
+    while (tsn < 100_000) : (tsn += 1) {
+        if (try r.receive(dataChunk(tsn, 0, .{ .begin = true, .end = true, .unordered = true }, "x")) == .accepted) accepted += 1;
+    }
+    try testing.expect(accepted <= r.hardLimit() / message_overhead);
+    try testing.expect(r.ready.items.len == accepted);
 }
 
 test "fragmented ordered messages cannot get past the pending count" {

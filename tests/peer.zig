@@ -11,6 +11,9 @@ const Side = struct {
     address: rtc.IpAddress,
     connected: bool = false,
     closed: ?rtc.Peer.CloseReason = null,
+    /// Messages and channel closes seen before `closed`.
+    messages_at_close: usize = 0,
+    channels_closed_at_close: usize = 0,
     opened: std.ArrayList(rtc.Peer.Channel) = .empty,
     channels_closed: usize = 0,
     messages: std.ArrayList(struct { channel: rtc.Peer.Channel, binary: bool, data: []u8 }) = .empty,
@@ -28,7 +31,12 @@ const Side = struct {
     fn drain(s: *Side) !void {
         while (s.peer.pollEvent()) |event| switch (event) {
             .connected => s.connected = true,
-            .closed => |reason| s.closed = reason,
+            .closed => |reason| {
+                try testing.expect(s.closed == null);
+                s.closed = reason;
+                s.messages_at_close = s.messages.items.len;
+                s.channels_closed_at_close = s.channels_closed;
+            },
             .channel_open => |ch| try s.opened.append(testing.allocator, ch),
             .channel_closed => s.channels_closed += 1,
             .message => |m| try s.messages.append(testing.allocator, .{
@@ -498,4 +506,149 @@ test "many channels created before negotiation all get streams" {
     }
     try n.negotiate();
     try n.runUntil(10_000, bothConnected);
+}
+
+fn bothOpened(n: *Network) bool {
+    return n.a.opened.items.len == 2 and n.b.opened.items.len == 2;
+}
+
+/// Runs the network for `duration_ms` of simulated time regardless of progress.
+fn runFor(n: *Network, duration_ms: u64) !void {
+    const until = n.now + duration_ms * ms;
+    while (n.now < until) {
+        if (!try n.step()) break;
+    }
+}
+
+fn sendSequenced(peer: *rtc.Peer, ch: rtc.Peer.Channel, next: *u32, limit: u32, size: usize) !void {
+    var payload: [8192]u8 = undefined;
+    while (next.* < limit) {
+        std.mem.writeInt(u32, payload[0..4], next.*, .little);
+        @memset(payload[4..size], @truncate(next.*));
+        peer.send(ch, payload[0..size], true) catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        next.* += 1;
+    }
+}
+
+fn expectSequenced(messages: anytype, size: usize, count: u32) !void {
+    var expected: u32 = 0;
+    for (messages) |m| {
+        if (m.data.len != size) continue;
+        try testing.expectEqual(expected, std.mem.readInt(u32, m.data[0..4], .little));
+        for (m.data[4..]) |byte| try testing.expectEqual(@as(u8, @truncate(expected)), byte);
+        expected += 1;
+    }
+    try testing.expectEqual(count, expected);
+}
+
+test "a paused receiver holds its window shut without failing and resumes in order" {
+    var n: Network = undefined;
+    try n.init(15, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothOpened);
+
+    n.b.peer.pauseReceive();
+    var next: u32 = 0;
+    const total = 2000;
+    try sendSequenced(n.a.peer, channels[0], &next, total, 4000);
+    try n.a.peer.send(channels[1], "unreliable while paused", true);
+    // Far longer than the retransmission budget of an unresponsive peer.
+    for (0..12) |_| {
+        try runFor(&n, 10_000);
+        try sendSequenced(n.a.peer, channels[0], &next, total, 4000);
+    }
+    try testing.expectEqual(@as(usize, 0), n.b.messages.items.len);
+    try testing.expect(n.a.closed == null and n.b.closed == null);
+    try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
+    try testing.expect(next < total);
+
+    n.b.peer.resumeReceive();
+    const Done = struct {
+        var want: u32 = 0;
+        var sent: *u32 = undefined;
+        var sender: *rtc.Peer = undefined;
+        var channel: rtc.Peer.Channel = undefined;
+        fn f(net: *Network) bool {
+            sendSequenced(sender, channel, sent, want, 4000) catch {};
+            var count: usize = 0;
+            for (net.b.messages.items) |m| count += @intFromBool(m.data.len == 4000);
+            return count == want;
+        }
+    };
+    Done.want = total;
+    Done.sent = &next;
+    Done.sender = n.a.peer;
+    Done.channel = channels[0];
+    try n.runUntil(120_000, Done.f);
+    try expectSequenced(n.b.messages.items, 4000, total);
+}
+
+test "a peer that ends while paused delivers what it received before closed" {
+    var n: Network = undefined;
+    try n.init(16, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothOpened);
+
+    n.b.peer.pauseReceive();
+    var next: u32 = 0;
+    try sendSequenced(n.a.peer, channels[0], &next, 50, 1000);
+    try runFor(&n, 2_000);
+    try testing.expectEqual(@as(usize, 0), n.b.messages.items.len);
+
+    // The remote aborts; the paused side learns of it at once but holds the events.
+    n.a.peer.abort();
+    try runFor(&n, 1_000);
+    try testing.expectEqual(rtc.Peer.State.failed, n.b.peer.getState());
+    try testing.expect(n.b.closed == null);
+
+    n.b.peer.resumeReceive();
+    try n.b.drain();
+    try testing.expect(n.b.closed != null);
+    try testing.expectEqual(@as(usize, 50), n.b.messages_at_close);
+    try testing.expectEqual(@as(usize, 2), n.b.channels_closed_at_close);
+    try expectSequenced(n.b.messages.items, 1000, 50);
+}
+
+test "repeated pause and resume under traffic loses and reorders nothing" {
+    var n: Network = undefined;
+    try n.init(17, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    n.loss = 5;
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(30_000, bothOpened);
+
+    var next: u32 = 0;
+    const total = 3000;
+    var round: usize = 0;
+    while (round < 400) : (round += 1) {
+        try sendSequenced(n.a.peer, channels[0], &next, total, 1500);
+        n.a.peer.send(channels[1], "u", true) catch {};
+        if (round % 2 == 0) n.b.peer.pauseReceive() else n.b.peer.resumeReceive();
+        try runFor(&n, 50);
+    }
+    n.b.peer.resumeReceive();
+    const Done = struct {
+        var sent: *u32 = undefined;
+        var sender: *rtc.Peer = undefined;
+        var channel: rtc.Peer.Channel = undefined;
+        fn f(net: *Network) bool {
+            sendSequenced(sender, channel, sent, total, 1500) catch {};
+            var count: usize = 0;
+            for (net.b.messages.items) |m| count += @intFromBool(m.data.len == 1500);
+            return count == total;
+        }
+    };
+    Done.sent = &next;
+    Done.sender = n.a.peer;
+    Done.channel = channels[0];
+    try n.runUntil(300_000, Done.f);
+    try expectSequenced(n.b.messages.items, 1500, total);
 }

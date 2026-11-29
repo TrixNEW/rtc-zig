@@ -80,6 +80,8 @@ pub const Sender = struct {
     ssthresh: usize,
     partial_bytes_acked: usize = 0,
     peer_rwnd: usize,
+    /// Window in the latest SACK, before subtracting what is in flight.
+    advertised_rwnd: usize,
     fast_recovery_exit: ?u32 = null,
     fast_retransmit_pending: bool = false,
 
@@ -113,6 +115,7 @@ pub const Sender = struct {
             .cwnd = @as(usize, initial_cwnd_mtus) * mtu,
             .ssthresh = peer_rwnd,
             .peer_rwnd = peer_rwnd,
+            .advertised_rwnd = peer_rwnd,
             .limit = limit,
             .rto = @as(u64, timing.rto_initial_ms) * ms,
         };
@@ -438,6 +441,7 @@ pub const Sender = struct {
         if (s.flight_size == 0) s.partial_bytes_acked = 0;
 
         s.peer_rwnd = @as(usize, sack.a_rwnd) -| s.flight_size;
+        s.advertised_rwnd = sack.a_rwnd;
         if (cum_advanced) s.restartT3(now) else if (s.outstanding.len == 0) s.t3_at = null;
 
         s.updateAdvancedAck();
@@ -496,13 +500,22 @@ pub const Sender = struct {
         s.rto = std.math.clamp(rto, @as(u64, s.timing.rto_min_ms) * ms, @as(u64, s.timing.rto_max_ms) * ms);
     }
 
+    /// The receiver's window cannot take a full chunk, so what is in flight
+    /// is a window probe rather than a sign of loss.
+    pub fn probingZeroWindow(s: *const Sender) bool {
+        return s.advertised_rwnd < s.maxChunkPayload();
+    }
+
     /// T3-rtx expiry (RFC 9260 section 6.3.3).
     pub fn onT3(s: *Sender, now: u64) void {
         s.t3_at = null;
         if (s.outstanding.len == 0) return;
         s.rto = @min(s.rto * 2, @as(u64, s.timing.rto_max_ms) * ms);
-        s.ssthresh = @max(s.cwnd / 2, 4 * s.mtu);
-        s.cwnd = s.mtu;
+        // Window probes do not affect cwnd (RFC 9260 section 6.1, rule A).
+        if (!s.probingZeroWindow()) {
+            s.ssthresh = @max(s.cwnd / 2, 4 * s.mtu);
+            s.cwnd = s.mtu;
+        }
         s.partial_bytes_acked = 0;
         s.fast_recovery_exit = null;
         s.rtt_tsn = null;

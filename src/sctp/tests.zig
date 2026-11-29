@@ -42,7 +42,7 @@ const Endpoint = struct {
     }
 
     fn drain(e: *Endpoint) !void {
-        while (e.association.pollEvent()) |event| switch (event) {
+        while (e.association.pollEvent(true)) |event| switch (event) {
             .established => e.established = true,
             .message => |m| try e.received.append(testing.allocator, .{
                 .stream = m.stream,
