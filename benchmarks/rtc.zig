@@ -119,11 +119,7 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, workload, "connect")) {
         const count = try std.fmt.parseInt(usize, args[2], 10);
         const shards = if (args.len > 3) try std.fmt.parseInt(usize, args[3], 10) else 0;
-        if (shards == 0) {
-            try connect(gpa, io, &certificate, count);
-        } else {
-            try connectSharded(gpa, io, &certificate, count, shards);
-        }
+        try connectSharded(gpa, io, &certificate, count, shards);
     } else if (std.mem.eql(u8, workload, "connect-serial")) {
         try connectSerial(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else if (std.mem.eql(u8, workload, "hol")) {
@@ -196,7 +192,7 @@ fn establish(gpa: std.mem.Allocator, a: *Side, b: *Side, certificate: *rtc.Certi
 
 const Opening = struct {
     side: *Side,
-    started: []const u64,
+    started: []u64,
     latency: []u64,
     open: []u8,
     remaining: std.atomic.Value(usize) = .init(0),
@@ -499,42 +495,6 @@ fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, siz
     });
 }
 
-fn connect(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
-    var a: Side = undefined;
-    var b: Side = undefined;
-    try initSides(gpa, io, &a, &b);
-    defer deinitSides(gpa, &a, &b);
-
-    const rss_before = process.residentBytes();
-    const cpu_start = process.cpuTime();
-    const start = a.runtime.now();
-    const latency = try establish(gpa, &a, &b, certificate, count);
-    defer gpa.free(latency);
-    const total = a.runtime.now() - start;
-    const cpu = process.cpuTime() - cpu_start;
-
-    // Let handshakes settle so the idle footprint is what gets measured.
-    const settle = a.runtime.now() + 1 * s;
-    while (a.runtime.now() < settle) {
-        try a.runtime.poll(0);
-        while (a.runtime.pollEvent()) |_| {}
-        try b.runtime.poll(5 * ms);
-        while (b.runtime.pollEvent()) |_| {}
-    }
-    const rss_after = process.residentBytes();
-
-    std.mem.sort(u64, latency, {}, std.sort.asc(u64));
-    try report("connect", .{
-        .connections = count,
-        .total_ms = @as(f64, @floatFromInt(total)) / ms,
-        .connections_per_second = @as(f64, @floatFromInt(count)) / (@as(f64, @floatFromInt(total)) / s),
-        .p50_ms = percentile(latency, 50) / 1000.0,
-        .p99_ms = percentile(latency, 99) / 1000.0,
-        .rss_per_connection_kib = @as(f64, @floatFromInt(rss_after -| rss_before)) / 1024.0 / @as(f64, @floatFromInt(count * 2)),
-        .cpu_ms_per_connection = @as(f64, @floatFromInt(cpu)) / ms / @as(f64, @floatFromInt(count)),
-    });
-}
-
 const Worker = struct {
     runtime: *rtc.Runtime,
     /// Answering peers on this runtime and their connection numbers; empty
@@ -542,7 +502,7 @@ const Worker = struct {
     handles: std.ArrayList(rtc.Runtime.Handle) = .empty,
     connections: std.ArrayList(usize) = .empty,
     open: std.ArrayList(u8) = .empty,
-    started: []const u64,
+    started: []u64,
     latency: []u64,
     remaining: *std.atomic.Value(usize),
     failed: *std.atomic.Value(bool),
@@ -575,15 +535,101 @@ const Worker = struct {
     }
 };
 
-/// `connect` across `shard_count` answering runtimes sharing one port and as
-/// many offering runtimes, every runtime on its own thread.
+/// One pair's setup, run as tasks on the runtimes' own threads: the offer
+/// on the client, the answer on the server, the answer applied on the client.
+const Setup = struct {
+    task: rtc.Runtime.Task = .{ .run = run },
+    step: enum { offer, answer, finish } = .offer,
+    done: Io.Event = .unset,
+    failed: bool = false,
+    connection: usize,
+    config: rtc.Peer.Config,
+    worker: *Worker,
+    offerer: rtc.Runtime.Handle = undefined,
+    offer: [4096]u8 = undefined,
+    offer_len: usize = 0,
+    answer: [4096]u8 = undefined,
+    answer_len: usize = 0,
+
+    fn run(task: *rtc.Runtime.Task, rt: *rtc.Runtime) void {
+        const setup: *Setup = @fieldParentPtr("task", task);
+        setup.step_(rt) catch {
+            setup.failed = true;
+        };
+        setup.done.set(rt.io);
+    }
+
+    fn step_(setup: *Setup, rt: *rtc.Runtime) !void {
+        switch (setup.step) {
+            .offer => {
+                // Each connection's clock starts when its offerer is created.
+                setup.worker.started[setup.connection] = rt.now();
+                setup.offerer = try rt.createPeer(setup.config, .{ .dedicated_socket = true });
+                const p = rt.peer(setup.offerer).?;
+                _ = try p.createChannel(.{ .label = "ReliableDataChannel" });
+                _ = try p.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 });
+                var w: Io.Writer = .fixed(&setup.offer);
+                try p.createOffer(rt.now(), &w);
+                setup.offer_len = w.buffered().len;
+            },
+            .answer => {
+                const handle = try rt.createPeer(setup.config, .{});
+                const p = rt.peer(handle).?;
+                try p.setRemoteDescription(rt.now(), .offer, setup.offer[0..setup.offer_len]);
+                var w: Io.Writer = .fixed(&setup.answer);
+                try p.createAnswer(rt.now(), &w);
+                setup.answer_len = w.buffered().len;
+                const gpa = counting.allocator();
+                try setup.worker.handles.append(gpa, handle);
+                try setup.worker.connections.append(gpa, setup.connection);
+                try setup.worker.open.append(gpa, 0);
+            },
+            .finish => try rt.peer(setup.offerer).?.setRemoteDescription(rt.now(), .answer, setup.answer[0..setup.answer_len]),
+        }
+    }
+};
+
+/// Sets up every `stride`th pair from `first` on one client and server
+/// runtime, which are already polling: all offers, then all answers, then
+/// all answers applied, so many handshakes are in flight at once.
+fn setUp(io: Io, client: *rtc.Runtime, server: *rtc.Runtime, worker: *Worker, certificate: *rtc.Certificate, first: usize, count: usize, stride: usize, failed: *std.atomic.Value(bool)) void {
+    const gpa = counting.allocator();
+    var setups: std.ArrayList(Setup) = .empty;
+    defer setups.deinit(gpa);
+    var i = first;
+    while (i < count) : (i += stride) {
+        setups.append(gpa, .{ .connection = i, .config = peerConfig(certificate), .worker = worker }) catch return failed.store(true, .release);
+    }
+    for ([_]@FieldType(Setup, "step"){ .offer, .answer, .finish }) |step| {
+        const rt = if (step == .answer) server else client;
+        for (setups.items) |*setup| {
+            setup.step = step;
+            setup.done.reset();
+            rt.post(&setup.task);
+        }
+        for (setups.items) |*setup| {
+            setup.done.waitUncancelable(io);
+            if (setup.failed) return failed.store(true, .release);
+        }
+    }
+}
+
+/// `count` connections started together. With `shard_count` of 0, one
+/// answering and one offering runtime; otherwise `shard_count` answering
+/// runtimes sharing one port and as many offering ones. Every runtime polls on
+/// its own thread from the start, and pairs are set up on those threads.
 fn connectSharded(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize, shard_count: usize) !void {
     const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
-    const servers = try gpa.alloc(rtc.Runtime, shard_count);
+    const shards = @max(shard_count, 1);
+    const servers = try gpa.alloc(rtc.Runtime, shards);
     defer gpa.free(servers);
-    try rtc.Runtime.initShards(servers, gpa, io, .{ .bind = loopback });
+    if (shard_count == 0) {
+        try servers[0].init(gpa, io, .{ .bind = loopback });
+    } else {
+        try rtc.Runtime.initShards(servers, gpa, io, .{ .bind = loopback });
+    }
     defer for (servers) |*r| r.deinit();
-    const clients = try gpa.alloc(rtc.Runtime, shard_count);
+    const clients = try gpa.alloc(rtc.Runtime, shards);
     defer gpa.free(clients);
     var initialized: usize = 0;
     defer for (clients[0..initialized]) |*r| r.deinit();
@@ -601,10 +647,10 @@ fn connectSharded(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate,
     var failed: std.atomic.Value(bool) = .init(false);
     var stop: std.atomic.Value(bool) = .init(false);
 
-    const workers = try gpa.alloc(Worker, 2 * shard_count);
+    const workers = try gpa.alloc(Worker, 2 * shards);
     defer gpa.free(workers);
     for (workers, 0..) |*w, i| w.* = .{
-        .runtime = if (i < shard_count) &servers[i] else &clients[i - shard_count],
+        .runtime = if (i < shards) &servers[i] else &clients[i - shards],
         .started = started,
         .latency = latency,
         .remaining = &remaining,
@@ -613,42 +659,23 @@ fn connectSharded(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate,
     };
     defer for (workers) |*w| w.deinit(gpa);
 
-    const rss_before = process.residentBytes();
-    const cpu_start = process.cpuTime();
-    const start = servers[0].now();
-    var description: [8192]u8 = undefined;
-    for (0..count) |i| {
-        const config = peerConfig(certificate);
-        const client = &clients[i % shard_count];
-        const server = &servers[i % shard_count];
-        const offerer = client.peer(try client.createPeer(config, .{ .dedicated_socket = true })).?;
-        const answer_handle = try server.createPeer(config, .{});
-        const answerer = server.peer(answer_handle).?;
-        _ = try offerer.createChannel(.{ .label = "ReliableDataChannel" });
-        _ = try offerer.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 });
-        const w = &workers[i % shard_count];
-        try w.handles.append(gpa, answer_handle);
-        try w.connections.append(gpa, i);
-        try w.open.append(gpa, 0);
-
-        started[i] = server.now();
-        var out: Io.Writer = .fixed(&description);
-        try offerer.createOffer(client.now(), &out);
-        try answerer.setRemoteDescription(server.now(), .offer, out.buffered());
-        out = .fixed(&description);
-        try answerer.createAnswer(server.now(), &out);
-        try offerer.setRemoteDescription(client.now(), .answer, out.buffered());
-    }
-
-    const threads = try gpa.alloc(std.Thread, workers.len);
+    const threads = try gpa.alloc(std.Thread, workers.len + shards);
     defer gpa.free(threads);
     var spawned: usize = 0;
     defer {
         stop.store(true, .release);
         for (threads[0..spawned]) |t| t.join();
     }
-    for (workers, threads) |*w, *t| {
-        t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    for (workers) |*w| {
+        threads[spawned] = try std.Thread.spawn(.{}, Worker.run, .{w});
+        spawned += 1;
+    }
+
+    const rss_before = process.residentBytes();
+    const cpu_start = process.cpuTime();
+    const start = servers[0].now();
+    for (0..shards) |k| {
+        threads[spawned] = try std.Thread.spawn(.{}, setUp, .{ io, &clients[k], &servers[k], &workers[k], certificate, k, count, shards, &failed });
         spawned += 1;
     }
     const deadline = start + 300 * s;
