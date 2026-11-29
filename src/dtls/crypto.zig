@@ -4,11 +4,13 @@
 const options = @import("options");
 
 comptime {
+    _ = @import("memory.zig");
     _ = @import("ecc.zig");
     if (options.fast_gcm) _ = @import("gcm.zig");
 }
 
 test {
+    _ = @import("memory.zig");
     _ = @import("ecc.zig");
     if (options.fast_gcm) _ = @import("gcm.zig");
 }

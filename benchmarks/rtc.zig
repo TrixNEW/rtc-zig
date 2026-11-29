@@ -987,6 +987,7 @@ fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: 
         if (client.now() >= next_report) {
             next_report += 60 * s;
             const elapsed = client.now() - start;
+            const memory = process.memory();
             try report("soak", .{
                 .elapsed_s = elapsed / s,
                 .connections = count,
@@ -1001,6 +1002,12 @@ fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: 
                 .rss_kib = process.residentBytes() / 1024,
                 .zig_live_kib = @divTrunc(counting.live.load(.monotonic), 1024),
                 .libc_live_kib = process.libcLiveBytes() / 1024,
+                .mbedtls_live_kib = rtc.dtls.nativeAllocatedBytes() / 1024,
+                .anonymous_kib = memory.anonymous / 1024,
+                .anon_huge_kib = memory.anon_huge / 1024,
+                .private_dirty_kib = memory.private_dirty / 1024,
+                .file_kib = (memory.rss -| memory.anonymous) / 1024,
+                .threads = memory.threads,
                 .cpu_percent = @as(f64, @floatFromInt(process.cpuTime() - cpu_start)) / @as(f64, @floatFromInt(elapsed)) * 100.0,
             });
         }

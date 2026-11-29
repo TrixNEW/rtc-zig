@@ -8,6 +8,13 @@
 #define MBEDTLS_HAVE_ASM
 #define MBEDTLS_DEPRECATED_REMOVED
 #define MBEDTLS_PLATFORM_C
+/* Counted libc allocations, from memory.zig; Mbed TLS takes no allocator context. */
+#define MBEDTLS_PLATFORM_MEMORY
+#define MBEDTLS_PLATFORM_CALLOC_MACRO rtc_mbedtls_calloc
+#define MBEDTLS_PLATFORM_FREE_MACRO rtc_mbedtls_free
+#include <stddef.h>
+void *rtc_mbedtls_calloc(size_t count, size_t size);
+void rtc_mbedtls_free(void *pointer);
 
 #define MBEDTLS_AES_C
 #define MBEDTLS_AESNI_C

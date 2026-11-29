@@ -50,6 +50,14 @@ const srtp_profiles = [_]c.mbedtls_ssl_srtp_profile{
     c.MBEDTLS_TLS_SRTP_UNSET,
 };
 
+extern fn rtc_mbedtls_live_bytes() usize;
+
+/// Bytes Mbed TLS holds across the whole process. It allocates from libc
+/// rather than a peer's allocator, so this is the only view of that memory.
+pub fn nativeAllocatedBytes() usize {
+    return rtc_mbedtls_live_bytes();
+}
+
 fn rng(context: ?*anyopaque, output: [*c]u8, len: usize) callconv(.c) c_int {
     const random: *const std.Random = @ptrCast(@alignCast(context.?));
     random.bytes(output[0..len]);
@@ -474,6 +482,26 @@ test "handshake verifies fingerprints and carries data" {
     try pair.server.feed(0, alert.data);
     try testing.expect(try pair.server.read(&plain) == null);
     try testing.expectEqual(State.closed, pair.server.state);
+}
+
+test "Mbed TLS memory is counted and fully released" {
+    const before = nativeAllocatedBytes();
+    {
+        var prng = std.Random.DefaultPrng.init(9);
+        var a: Certificate = undefined;
+        try a.generate(prng.random());
+        defer a.deinit();
+        var pair: Pair = undefined;
+        try pair.client.init(testing.allocator, &a, .client, prng.random(), 1200);
+        defer pair.client.deinit();
+        try pair.server.init(testing.allocator, &a, .server, prng.random(), 1200);
+        defer pair.server.deinit();
+        pair.client.expectFingerprints(&.{a.fingerprint});
+        pair.server.expectFingerprints(&.{a.fingerprint});
+        _ = try handshake(&pair, null);
+        try testing.expect(nativeAllocatedBytes() > before);
+    }
+    try testing.expectEqual(before, nativeAllocatedBytes());
 }
 
 test "handshake survives loss" {

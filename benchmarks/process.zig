@@ -65,6 +65,49 @@ pub fn residentBytes() u64 {
     return pages * std.heap.pageSize();
 }
 
+pub const Memory = struct {
+    rss: u64 = 0,
+    anonymous: u64 = 0,
+    anon_huge: u64 = 0,
+    private_dirty: u64 = 0,
+    threads: u64 = 0,
+};
+
+/// Breaks the resident set down from /proc/self/smaps_rollup, to tell heap
+/// growth apart from file pages and huge-page promotion. Linux only.
+pub fn memory() Memory {
+    var result: Memory = .{};
+    if (builtin.os.tag != .linux) return result;
+    var buffer: [4096]u8 = undefined;
+    for ([_][:0]const u8{ "/proc/self/smaps_rollup", "/proc/self/status" }) |path| {
+        const text = readProc(path, &buffer) orelse continue;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const key = line[0..colon];
+            var words = std.mem.tokenizeAny(u8, line[colon + 1 ..], " \t");
+            const value = std.fmt.parseInt(u64, words.next() orelse continue, 10) catch continue;
+            if (std.mem.eql(u8, key, "Rss")) result.rss = value * 1024;
+            if (std.mem.eql(u8, key, "Anonymous")) result.anonymous = value * 1024;
+            if (std.mem.eql(u8, key, "AnonHugePages")) result.anon_huge = value * 1024;
+            if (std.mem.eql(u8, key, "Private_Dirty")) result.private_dirty = value * 1024;
+            if (std.mem.eql(u8, key, "Threads")) result.threads = value;
+        }
+    }
+    return result;
+}
+
+fn readProc(path: [:0]const u8, buffer: []u8) ?[]const u8 {
+    const linux = std.os.linux;
+    const opened = linux.open(path, .{}, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(opened);
+    defer _ = linux.close(fd);
+    const read = linux.read(fd, buffer.ptr, buffer.len);
+    if (linux.errno(read) != .SUCCESS) return null;
+    return buffer[0..read];
+}
+
 const ProcessMemoryCounters = extern struct {
     cb: u32,
     page_fault_count: u32,
