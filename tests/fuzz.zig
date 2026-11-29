@@ -218,16 +218,25 @@ test "fuzz SCTP and DCEP behind DTLS" {
         std.mem.writeInt(u16, packet[0..2], 5000, .big);
         std.mem.writeInt(u16, packet[2..4], 5000, .big);
         std.mem.writeInt(u32, packet[4..8], association.local_tag, .big);
-        const kinds = [_]u8{ 0, 3, 4, 5, 7, 9, 10, 11, 14, 130, 192 };
+        // The peers negotiated I-DATA, so data travels as I-DATA (64) and
+        // abandonment as I-FORWARD-TSN (194).
+        const kinds = [_]u8{ 64, 64, 3, 4, 5, 7, 9, 10, 11, 14, 130, 194 };
         packet[12] = kinds[r.uintLessThan(usize, kinds.len)];
         const chunk_len = 4 + r.uintLessThan(u16, @intCast(len - 12 - 3));
         std.mem.writeInt(u16, packet[14..16], chunk_len, .big);
-        if (packet[12] == 0 and len >= 28) {
-            // A DATA chunk for the fuzz channel's stream carrying DCEP or user data.
+        if (packet[12] == 64 and len >= 32) {
+            // An I-DATA chunk for the fuzz channel's stream near the expected
+            // TSN and MID, carrying DCEP or user data.
+            std.mem.writeInt(u32, packet[16..20], association.receiver.?.cumulative_tsn +% 1 +% r.uintLessThan(u32, 8), .big);
             std.mem.writeInt(u16, packet[20..22], 1, .big);
-            const ppids = [_]u32{ 50, 51, 53, 56, 57, 1234 };
-            std.mem.writeInt(u32, packet[24..28], ppids[r.uintLessThan(usize, ppids.len)], .big);
-            if (len > 28 and r.boolean()) packet[28] = 0x03;
+            std.mem.writeInt(u32, packet[24..28], r.uintLessThan(u32, 4), .big);
+            if (packet[13] & 2 != 0) {
+                const ppids = [_]u32{ 50, 51, 53, 56, 57, 1234 };
+                std.mem.writeInt(u32, packet[28..32], ppids[r.uintLessThan(usize, ppids.len)], .big);
+            } else {
+                std.mem.writeInt(u32, packet[28..32], r.uintLessThan(u32, 5), .big);
+            }
+            if (len > 32 and r.boolean()) packet[32] = 0x03;
         }
         std.mem.writeInt(u32, packet[8..12], sctpChecksum(packet[0..len]), .little);
         association.handlePacket(pair.now, packet[0..len]) catch {};

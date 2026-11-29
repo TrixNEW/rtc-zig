@@ -39,8 +39,9 @@ pub const Config = struct {
     zero_checksum: bool = true,
     /// Offer user message interleaving (RFC 8260): fragments of messages on
     /// different streams share the wire, so a small message is not stuck
-    /// behind a large one on another channel. Used only if the peer offers it too.
-    interleaving: bool = false,
+    /// behind a large one on another channel. Used only if the peer offers
+    /// it too; otherwise DATA chunks are used as before.
+    interleaving: bool = true,
 };
 
 pub const State = enum {

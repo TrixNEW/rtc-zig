@@ -15,6 +15,8 @@
 //! `--chacha20` selects the suite used by unpatched libdatachannel for an
 //! equal-crypto comparison. `--crc32c` disables RFC 9653 zero checksums so
 //! every packet carries a CRC32c, as with the other implementations.
+//! `--no-interleaving` turns off SCTP message interleaving (RFC 8260), which
+//! rtc-zig otherwise negotiates with itself.
 
 const std = @import("std");
 const rtc = @import("rtc");
@@ -31,6 +33,7 @@ var threaded_setup = true;
 var implementation: []const u8 = "rtc-zig";
 var cipher_preference: rtc.dtls.CipherPreference = .aes_gcm;
 var zero_checksum = true;
+var interleaving = true;
 
 fn peerConfig(certificate: *rtc.Certificate) rtc.Peer.Config {
     return .{
@@ -38,7 +41,7 @@ fn peerConfig(certificate: *rtc.Certificate) rtc.Peer.Config {
         .seed = undefined,
         .connect_timeout_ms = 120_000,
         .dtls_cipher_preference = cipher_preference,
-        .sctp = .{ .zero_checksum = zero_checksum },
+        .sctp = .{ .zero_checksum = zero_checksum, .interleaving = interleaving },
     };
 }
 
@@ -93,6 +96,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[1], "--crc32c")) {
             implementation = if (cipher_preference == .chacha20) "rtc-zig-chacha20-crc32c" else "rtc-zig-crc32c";
             zero_checksum = false;
+        } else if (std.mem.eql(u8, args[1], "--no-interleaving")) {
+            implementation = "rtc-zig-data";
+            interleaving = false;
         } else return error.Usage;
     }
     if (args.len < 3) return error.Usage;
@@ -344,8 +350,9 @@ fn headOfLine(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cou
     var ping: [64]u8 = @splat(0);
     const start = a.runtime.now();
     for (0..count) |i| {
-        // Keep the reliable channel busy without filling the shared send buffer.
-        while (peer.bufferedAmount(bulk_channel) < 512 * 1024) {
+        // Keep the reliable channel busy while leaving room in the send buffer
+        // SCTP shares across channels, so pings are never refused.
+        while (peer.stats().bytes_unacknowledged + bulk.len < 768 * 1024) {
             peer.send(bulk_channel, bulk, true) catch break;
         }
         std.mem.writeInt(u64, ping[0..8], i, .little);
@@ -369,7 +376,7 @@ fn headOfLine(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cou
                 received += 1;
                 break;
             }
-            while (peer.bufferedAmount(bulk_channel) < 512 * 1024) {
+            while (peer.stats().bytes_unacknowledged + bulk.len < 768 * 1024) {
                 peer.send(bulk_channel, bulk, true) catch break;
             }
         } else lost += 1;
@@ -382,8 +389,11 @@ fn headOfLine(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cou
         .pings = count,
         .received = received,
         .lost = lost,
+        .interleaving = peer.stats().interleaving,
         .p50_us = percentile(sorted, 50),
+        .p95_us = percentile(sorted, 95),
         .p99_us = percentile(sorted, 99),
+        .p999_us = percentile(sorted, 99.9),
         .max_us = percentile(sorted, 100),
         .sent_mib_per_second = @as(f64, @floatFromInt(peer.stats().bytes_sent - bulk_start)) / (@as(f64, @floatFromInt(elapsed)) / s) / (1024 * 1024),
     });

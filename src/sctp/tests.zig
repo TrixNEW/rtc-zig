@@ -223,7 +223,7 @@ fn expectIntact(received: []const Received, ordered: bool, count: u32, complete:
 
 test "simultaneous open establishes both sides" {
     var sim: Sim = undefined;
-    sim.init(1, .{}, .{});
+    sim.init(1, .{}, plain);
     defer sim.deinit();
     try sim.connect();
     try testing.expectEqual(Association.State.established, sim.a.association.state);
@@ -233,7 +233,7 @@ test "simultaneous open establishes both sides" {
 
 test "one side opening alone still connects" {
     var sim: Sim = undefined;
-    sim.init(2, .{ .loss = 30 }, .{});
+    sim.init(2, .{ .loss = 30 }, plain);
     defer sim.deinit();
     sim.a.association.connect(0);
     try sim.runUntil(120_000, struct {
@@ -245,7 +245,7 @@ test "one side opening alone still connects" {
 
 test "reliable ordered delivery over a hostile link" {
     var sim: Sim = undefined;
-    sim.init(3, .{ .loss = 10, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, .{});
+    sim.init(3, .{ .loss = 10, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, plain);
     defer sim.deinit();
     try sim.connect();
     try transfer(&sim, 300, .{});
@@ -254,7 +254,7 @@ test "reliable ordered delivery over a hostile link" {
 
 test "reliable unordered delivery over a hostile link" {
     var sim: Sim = undefined;
-    sim.init(4, .{ .loss = 10, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, .{});
+    sim.init(4, .{ .loss = 10, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, plain);
     defer sim.deinit();
     try sim.connect();
     try transfer(&sim, 300, .{ .unordered = true });
@@ -263,7 +263,7 @@ test "reliable unordered delivery over a hostile link" {
 
 test "unreliable messages never duplicate and release memory" {
     var sim: Sim = undefined;
-    sim.init(5, .{ .loss = 15, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, .{});
+    sim.init(5, .{ .loss = 15, .duplicate = 5, .delay_ms = 20, .jitter_ms = 30 }, plain);
     defer sim.deinit();
     try sim.connect();
     try transfer(&sim, 300, .{ .unordered = true, .max_retransmits = 0 });
@@ -277,7 +277,7 @@ test "unreliable messages never duplicate and release memory" {
 
 test "ordered partial reliability keeps order without stalling" {
     var sim: Sim = undefined;
-    sim.init(6, .{ .loss = 15, .delay_ms = 20, .jitter_ms = 30 }, .{});
+    sim.init(6, .{ .loss = 15, .delay_ms = 20, .jitter_ms = 30 }, plain);
     defer sim.deinit();
     try sim.connect();
     try transfer(&sim, 200, .{ .max_retransmits = 1 });
@@ -287,7 +287,7 @@ test "ordered partial reliability keeps order without stalling" {
 
 test "timed partial reliability" {
     var sim: Sim = undefined;
-    sim.init(7, .{ .loss = 20, .delay_ms = 50, .jitter_ms = 50 }, .{});
+    sim.init(7, .{ .loss = 20, .delay_ms = 50, .jitter_ms = 50 }, plain);
     defer sim.deinit();
     try sim.connect();
     try transfer(&sim, 100, .{ .lifetime_ms = 150 });
@@ -297,7 +297,7 @@ test "timed partial reliability" {
 
 test "TSN wraparound" {
     var sim: Sim = undefined;
-    sim.init(8, .{ .loss = 5, .jitter_ms = 10 }, .{});
+    sim.init(8, .{ .loss = 5, .jitter_ms = 10 }, plain);
     defer sim.deinit();
     sim.a.association.connect(0);
     sim.b.association.connect(0);
@@ -315,7 +315,7 @@ test "TSN wraparound" {
 
 test "stream reset completes in both directions" {
     var sim: Sim = undefined;
-    sim.init(9, .{ .loss = 10, .jitter_ms = 10 }, .{});
+    sim.init(9, .{ .loss = 10, .jitter_ms = 10 }, plain);
     defer sim.deinit();
     try sim.connect();
     try sim.a.association.send(1, 53, "last before close", .{});
@@ -338,7 +338,7 @@ test "stream reset completes in both directions" {
 
 test "graceful shutdown delivers queued data first" {
     var sim: Sim = undefined;
-    sim.init(10, .{ .loss = 10, .jitter_ms = 10 }, .{});
+    sim.init(10, .{ .loss = 10, .jitter_ms = 10 }, plain);
     defer sim.deinit();
     try sim.connect();
     var buffer: [65536]u8 = undefined;
@@ -356,7 +356,7 @@ test "graceful shutdown delivers queued data first" {
 
 test "abort closes the peer" {
     var sim: Sim = undefined;
-    sim.init(11, .{}, .{});
+    sim.init(11, .{}, plain);
     defer sim.deinit();
     try sim.connect();
     sim.a.association.abort();
@@ -370,7 +370,7 @@ test "abort closes the peer" {
 
 test "dead peer times out" {
     var sim: Sim = undefined;
-    sim.init(12, .{}, .{ .timing = .{ .rto_max_ms = 1000 } });
+    sim.init(12, .{}, .{ .interleaving = false, .timing = .{ .rto_max_ms = 1000 } });
     defer sim.deinit();
     try sim.connect();
     try sim.a.association.send(1, 53, "into the void", .{});
@@ -385,7 +385,7 @@ test "dead peer times out" {
 
 test "send buffer applies backpressure instead of dropping" {
     var sim: Sim = undefined;
-    sim.init(13, .{}, .{ .send_buffer = 64 * 1024 });
+    sim.init(13, .{}, .{ .interleaving = false, .send_buffer = 64 * 1024 });
     defer sim.deinit();
     try sim.connect();
     var buffer: [1024]u8 = undefined;
@@ -406,7 +406,7 @@ test "send buffer applies backpressure instead of dropping" {
 
 test "survives garbage with valid checksums" {
     var sim: Sim = undefined;
-    sim.init(14, .{}, .{});
+    sim.init(14, .{}, plain);
     defer sim.deinit();
     try sim.connect();
     const tag = sim.b.association.local_tag;
@@ -433,7 +433,7 @@ test "survives garbage with valid checksums" {
 test "many seeds, mixed reliability, harsh link" {
     for (100..140) |seed| {
         var sim: Sim = undefined;
-        sim.init(seed, .{ .loss = 20, .duplicate = 10, .delay_ms = 15, .jitter_ms = 40 }, .{});
+        sim.init(seed, .{ .loss = 20, .duplicate = 10, .delay_ms = 15, .jitter_ms = 40 }, plain);
         defer sim.deinit();
         try sim.connect();
         const options: Association.SendOptions = switch (seed % 4) {
@@ -489,7 +489,7 @@ test "DATA before the handshake completes is ignored" {
 
 test "a deferred reset delivers every replayed message" {
     var sim: Sim = undefined;
-    sim.init(1, .{}, .{});
+    sim.init(1, .{}, plain);
     defer sim.deinit();
     try sim.connect();
     const b = &sim.b;
@@ -524,7 +524,7 @@ test "a deferred reset delivers every replayed message" {
 
 test "DATA on an unnegotiated stream is acknowledged" {
     var sim: Sim = undefined;
-    sim.init(2, .{}, .{});
+    sim.init(2, .{}, plain);
     defer sim.deinit();
     try sim.connect();
     const b = &sim.b;
@@ -547,7 +547,7 @@ test "DATA on an unnegotiated stream is acknowledged" {
 test "zero checksums are sent only to a peer that announced them" {
     for ([_]bool{ true, false }) |b_accepts| {
         var sim: Sim = undefined;
-        sim.init(3, .{}, .{});
+        sim.init(3, .{}, plain);
         defer sim.deinit();
         sim.b.association.config.zero_checksum = b_accepts;
         try sim.connect();
@@ -565,6 +565,7 @@ test "zero checksums are sent only to a peer that announced them" {
 }
 
 const interleaved: Association.Config = .{ .interleaving = true };
+const plain: Association.Config = .{ .interleaving = false };
 
 test "I-DATA is used only when both sides offer it" {
     for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, true } }) |offers| {
@@ -632,7 +633,7 @@ fn unsentWhenSmallArrives(config: Association.Config) !usize {
 
 test "with I-DATA a small message overtakes a large one on another stream" {
     // With DATA it waits until every fragment of the large one has a TSN.
-    try testing.expectEqual(@as(usize, 0), try unsentWhenSmallArrives(.{}));
+    try testing.expectEqual(@as(usize, 0), try unsentWhenSmallArrives(plain));
     try testing.expect(try unsentWhenSmallArrives(interleaved) > 150 * 1024);
 }
 
@@ -737,7 +738,7 @@ test "I-DATA rejects the chunk type it replaces and inconsistent fragments" {
     }
     {
         var sim: Sim = undefined;
-        sim.init(26, .{}, .{});
+        sim.init(26, .{}, plain);
         defer sim.deinit();
         try sim.connect();
         try inject(&sim.b, injectIData(0, 3, "unexpected"));
