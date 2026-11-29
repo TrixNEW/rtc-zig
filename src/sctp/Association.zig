@@ -200,17 +200,26 @@ pub fn hasEvents(a: *const Association) bool {
     return a.event_head < a.events.items.len;
 }
 
+/// Size of the message `pollEvent` returns next, or null if the next event
+/// is not a message.
+pub fn peekMessageSize(a: *const Association) ?usize {
+    if (a.event_head == a.events.items.len or a.events.items[a.event_head] != .message) return null;
+    const receiver = &(a.receiver orelse return null);
+    if (receiver.ready_head == receiver.ready.items.len) return null;
+    return receiver.ready.items[receiver.ready_head].len;
+}
+
 fn emit(a: *Association, event: Event) void {
     a.events.append(a.allocator, .{ .event = event }) catch {};
 }
 
-/// With `deliver_messages` false, events stop at the first undelivered
-/// message so nothing behind it is reordered; the message keeps counting
-/// against the receive window, which throttles the remote.
-pub fn pollEvent(a: *Association, deliver_messages: bool) ?Event {
+/// Events stop at the first message larger than `message_limit`, so nothing
+/// behind it is reordered; the held message keeps counting against the
+/// receive window, which throttles the remote.
+pub fn pollEvent(a: *Association, message_limit: usize) ?Event {
     while (a.event_head < a.events.items.len) {
         const entry = a.events.items[a.event_head];
-        if (entry == .message and !deliver_messages) {
+        if (entry == .message and (a.peekMessageSize() orelse 0) > message_limit) {
             if (a.sender) |*sender| if (sender.low_events.pop()) |stream| return .{ .buffered_amount_low = stream };
             return null;
         }

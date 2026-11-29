@@ -413,8 +413,8 @@ fn sctpOne(_: void, smith: *testing.Smith) !void {
         while (b.pollPacket(now, &buffer)) |p| try a.handlePacket(now, p);
         if (now > std.time.ns_per_s) return error.NotEstablished;
     }
-    while (a.pollEvent(true)) |_| {}
-    while (b.pollEvent(true)) |_| {}
+    while (a.pollEvent(std.math.maxInt(usize))) |_| {}
+    while (b.pollEvent(std.math.maxInt(usize))) |_| {}
 
     var packet: [1200]u8 = undefined;
     for (0..32) |_| {
@@ -427,8 +427,8 @@ fn sctpOne(_: void, smith: *testing.Smith) !void {
         try b.handlePacket(now, packet[0..len]);
         now += smith.valueRangeAtMost(u64, 0, 2 * std.time.ns_per_s);
         b.handleTimeout(now);
-        while (b.pollEvent(true)) |_| {}
+        while (b.pollEvent(std.math.maxInt(usize))) |_| {}
         while (b.pollPacket(now, &buffer)) |p| a.handlePacket(now, p) catch {};
-        while (a.pollEvent(true)) |_| {}
+        while (a.pollEvent(std.math.maxInt(usize))) |_| {}
     }
 }

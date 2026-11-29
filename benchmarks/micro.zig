@@ -157,8 +157,8 @@ fn sctpTransfer(io: Io) !void {
         _ = try Pump.run(&b, &a, t, &buffer);
         t += std.time.ns_per_ms;
     }
-    while (a.pollEvent(true)) |_| {}
-    while (b.pollEvent(true)) |_| {}
+    while (a.pollEvent(std.math.maxInt(usize))) |_| {}
+    while (b.pollEvent(std.math.maxInt(usize))) |_| {}
 
     var message: [1024]u8 = undefined;
     @memset(&message, 1);
@@ -172,10 +172,10 @@ fn sctpTransfer(io: Io) !void {
         while (sent < n) : (sent += 1) a.send(1, 53, &message, .{}) catch break;
         packets += try Pump.run(&a, &b, t, &buffer);
         packets += try Pump.run(&b, &a, t, &buffer);
-        while (b.pollEvent(true)) |e| {
+        while (b.pollEvent(std.math.maxInt(usize))) |e| {
             if (e == .message) delivered += 1;
         }
-        while (a.pollEvent(true)) |_| {}
+        while (a.pollEvent(std.math.maxInt(usize))) |_| {}
         t += 100 * std.time.ns_per_us;
         a.handleTimeout(t);
         b.handleTimeout(t);

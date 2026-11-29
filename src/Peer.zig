@@ -149,6 +149,8 @@ pub const Stats = struct {
     /// Negotiated DTLS cipher suite, empty before the handshake completes.
     cipher_suite: []const u8,
     bytes_in_flight: usize,
+    /// Bytes accepted by `send` that the remote has not acknowledged.
+    bytes_unacknowledged: usize,
 };
 
 const Early = struct {
@@ -277,6 +279,12 @@ pub fn resumeReceive(p: *Peer) void {
 
 pub fn isReceivePaused(p: *const Peer) bool {
     return p.receive_paused;
+}
+
+/// Whether SCTP holds events that `pollEvent` has not returned, such as a
+/// message held back by a pause or a `pollEventWithin` limit.
+pub fn holdsEvents(p: *const Peer) bool {
+    return p.has_association and p.association.hasEvents();
 }
 
 /// Records that the driver must poll this peer again.
@@ -631,6 +639,14 @@ fn count(p: *Peer, t: net.Transmit) net.Transmit {
 }
 
 pub fn pollEvent(p: *Peer) ?Event {
+    return p.pollEventWithin(std.math.maxInt(usize));
+}
+
+/// Like `pollEvent`, but stops before a message larger than `limit` bytes,
+/// leaving it queued, so a caller copying messages into a bounded queue can
+/// take only what fits.
+pub fn pollEventWithin(p: *Peer, limit: usize) ?Event {
+    const message_limit = if (p.receive_paused) 0 else limit;
     while (true) {
         if (p.event_head < p.events.items.len) {
             const event = p.events.items[p.event_head];
@@ -641,7 +657,7 @@ pub fn pollEvent(p: *Peer) ?Event {
         p.event_head = 0;
         if (!p.has_association) return p.pollClose();
 
-        const event = p.association.pollEvent(!p.receive_paused) orelse {
+        const event = p.association.pollEvent(message_limit) orelse {
             // Draining messages can reopen the receive window, which the remote should hear about.
             if (p.association.wantsToSend()) p.markDirty();
             if (p.association.hasEvents()) return null;
@@ -799,6 +815,11 @@ fn openChannels(p: *Peer) void {
 fn handleMessage(p: *Peer, stream: u16, ppid: u32, data: []const u8) ?Message {
     if (ppid == channel.ppid.dcep) {
         p.handleDcep(stream, data);
+        return null;
+    }
+    // Larger than our a=max-message-size allows (RFC 8841 section 6).
+    if (data.len > p.config.max_message_size) {
+        p.fail(.sctp_failed);
         return null;
     }
     const index = p.streams.get(stream) orelse return null;
@@ -1055,5 +1076,6 @@ pub fn stats(p: *const Peer) Stats {
         .congestion_window = if (sender) |s| s.cwnd else 0,
         .cipher_suite = if (p.has_session and p.session.state == .connected) p.session.cipherSuite() else "",
         .bytes_in_flight = if (sender) |s| s.flight_size else 0,
+        .bytes_unacknowledged = if (sender) |s| s.held else 0,
     };
 }

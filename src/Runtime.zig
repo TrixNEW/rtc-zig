@@ -33,6 +33,7 @@ const Runtime = @This();
 const std = @import("std");
 const builtin = @import("builtin");
 const Peer = @import("Peer.zig");
+const Connection = @import("Connection.zig");
 const net = @import("net.zig");
 const stun = @import("stun.zig");
 const udp = @import("udp.zig");
@@ -120,6 +121,7 @@ const Slot = struct {
     connected: ?*Endpoint = null,
     /// A remote a connected socket could not be opened for; not retried.
     unconnectable: ?IpAddress = null,
+    connection: ?*Connection = null,
 };
 
 /// Work for the runtime's thread, posted from any thread. The poster owns
@@ -246,6 +248,10 @@ pub fn initShards(shards: []Runtime, allocator: Allocator, io: Io, config: Confi
 /// Runs tasks still pending, so no poster waits forever, then frees
 /// everything. Nothing may be posted once this has started.
 pub fn deinit(rt: *Runtime) void {
+    for (rt.slots.items) |*slot| {
+        if (slot.connection) |c| c.detach();
+        slot.connection = null;
+    }
     rt.runTasks();
     for (rt.slots.items) |*slot| {
         if (slot.peer) |p| p.destroy();
@@ -398,6 +404,8 @@ pub fn peer(rt: *Runtime, handle: Handle) ?*Peer {
 pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     const p = rt.peer(handle) orelse return;
     const slot = &rt.slots.items[handle.index];
+    if (slot.connection) |c| c.detach();
+    slot.connection = null;
     for (slot.routes.items) |key| {
         if (rt.routes.get(key) == handle.index) _ = rt.routes.remove(key);
     }
@@ -425,6 +433,26 @@ fn releaseEndpoints(rt: *Runtime, slot: *Slot) void {
     if (slot.connected) |endpoint| rt.removeEndpoint(endpoint);
     slot.connected = null;
     slot.unconnectable = null;
+}
+
+/// Gives other threads access to the peer through a `Connection`, returned
+/// with one reference for the caller. From then on its messages and channel
+/// events go to the connection; `pollEvent` still returns every event but
+/// messages, and the connection decides when the peer's receive is paused.
+pub fn attach(rt: *Runtime, handle: Handle, options: Connection.Options) !*Connection {
+    const p = rt.peer(handle) orelse return error.InvalidHandle;
+    const slot = &rt.slots.items[handle.index];
+    if (slot.connection != null) return error.AlreadyAttached;
+    const c = try Connection.create(rt.allocator, rt.io, rt, handle, p, options);
+    slot.connection = c;
+    p.markDirty();
+    return c;
+}
+
+pub fn serviceConnection(rt: *Runtime, c: *Connection) void {
+    const p = rt.peer(c.handle) orelse return;
+    c.pump(rt, p);
+    rt.queueEvents(c.handle.index);
 }
 
 /// Wakes a `poll` blocked in another thread. Thread-safe.
@@ -657,18 +685,24 @@ fn flush(rt: *Runtime) !void {
 
 fn flushPeer(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
     const slot = &rt.slots.items[index];
+    // Before the dirty flag clears, so the messages it moves out go in this flush.
+    if (slot.connection) |c| c.pump(rt, p);
     p.clearDirty();
     rt.trackUfrag(index, p);
     if (rt.config.shard != null) rt.trackConnected(index, p);
     rt.drainTransmits(current, index, p);
     rt.schedule(index, p);
-    if (!slot.has_events) {
-        rt.eventful.append(rt.allocator, index) catch {
-            rt.events_overflow = true;
-            return;
-        };
-        slot.has_events = true;
-    }
+    rt.queueEvents(index);
+}
+
+fn queueEvents(rt: *Runtime, index: u32) void {
+    const slot = &rt.slots.items[index];
+    if (slot.has_events) return;
+    rt.eventful.append(rt.allocator, index) catch {
+        rt.events_overflow = true;
+        return;
+    };
+    slot.has_events = true;
 }
 
 /// Keeps a sharded peer's connected socket on its selected, verified path on
@@ -785,7 +819,7 @@ pub fn pollEvent(rt: *Runtime) ?Event {
         const index = rt.eventful.items[rt.event_cursor];
         const slot = &rt.slots.items[index];
         if (slot.peer) |p| {
-            if (p.pollEvent()) |event| return .{ .peer = .{ .index = index, .generation = slot.generation }, .event = event };
+            if (nextEvent(slot, p)) |event| return .{ .peer = .{ .index = index, .generation = slot.generation }, .event = event };
         }
         slot.has_events = false;
         rt.event_cursor += 1;
@@ -795,9 +829,14 @@ pub fn pollEvent(rt: *Runtime) ?Event {
     if (rt.events_overflow) {
         for (rt.slots.items, 0..) |*slot, index| {
             const p = slot.peer orelse continue;
-            if (p.pollEvent()) |event| return .{ .peer = .{ .index = @intCast(index), .generation = slot.generation }, .event = event };
+            if (nextEvent(slot, p)) |event| return .{ .peer = .{ .index = @intCast(index), .generation = slot.generation }, .event = event };
         }
         rt.events_overflow = false;
     }
     return null;
+}
+
+fn nextEvent(slot: *Slot, p: *Peer) ?Peer.Event {
+    if (slot.connection) |c| return c.forward(p);
+    return p.pollEvent();
 }

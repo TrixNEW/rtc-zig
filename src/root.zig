@@ -5,6 +5,7 @@
 
 pub const Peer = @import("Peer.zig");
 pub const Runtime = @import("Runtime.zig");
+pub const Connection = @import("Connection.zig");
 pub const Certificate = @import("dtls.zig").Certificate;
 pub const DtlsRole = @import("dtls.zig").Role;
 
@@ -45,4 +46,5 @@ test {
     _ = @import("sctp/tests.zig");
     _ = @import("Peer.zig");
     _ = @import("udp.zig");
+    _ = @import("Connection.zig");
 }
