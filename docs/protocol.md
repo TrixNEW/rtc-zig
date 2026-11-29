@@ -82,7 +82,9 @@ and Bedrock's own configuration were not exercised.
 - ICE-lite agents never check, so an authenticated request is all that
   validates an address. `Runtime` refuses ICE-lite peers on the shared socket,
   and a lite agent keeps its first selected path, moving only once after an
-  ICE restart.
+  ICE restart. A remote that can renegotiate can still point its own
+  session's traffic at another address once per restart, so use ICE-lite
+  only with trusted signaling.
 - Mbed TLS allocates through libc, outside the allocator given to `Peer`.
 - Shards need Linux; elsewhere, run one runtime per port. Each sharded peer
   holds one extra file descriptor for its connected socket. A sharded peer

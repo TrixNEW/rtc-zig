@@ -58,13 +58,14 @@ v0.24.5 unpatched on Mbed TLS 3.6.7, Pion is webrtc v4.2.26.
 | Reliable 1 KiB (MiB/s) | 139 | 21 | 47 |
 | Reliable 64 KiB (MiB/s) | 146 | 30 | 53 |
 | CPU per 1 KiB message (µs) | 11 | 140 | 84 |
-| One connection, fresh process (ms) | 2.1 | 8.8 | 4.0 |
-| 500 concurrent connections (ms) | 326 | 1168 | 350 |
-| Memory per peer at 500 connections (KiB) | 36 | 216 | 234 |
+| One connection, fresh process (ms) | 2.2 | 9.8 | 4.6 |
+| 500 concurrent connections (ms) | 469 | 1487 | 419 |
+| Memory per peer at 500 connections (KiB) | 35 | 216 | 234 |
 
 rtc-zig and Pion negotiate AES-128-GCM, unpatched libdatachannel
 ChaCha20-Poly1305; rtc-zig on ChaCha20 is within 20% of the rtc-zig column.
-Every rtc-zig row here runs one runtime per side. Methodology, every
+Every rtc-zig row here runs one runtime per side; with two shards on one
+port, 500 connections take 363 ms. Methodology, every
 workload, shard and head-of-line results, the comparison with the previous
 version, and raw data are in [benchmarks](benchmarks/README.md).
 
