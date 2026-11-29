@@ -45,7 +45,7 @@ const Server = struct {
         return false;
     }
 
-    /// A datagram for the server's own address, from the client.
+    /// Handles datagrams sent by the client to the TURN server.
     fn fromClient(s: *Server, from: rtc.IpAddress, data: []const u8) !void {
         if (data[0] >= 0x40 and data[0] <= 0x4f) {
             const number = std.mem.readInt(u16, data[0..2], .big);
@@ -92,7 +92,7 @@ const Server = struct {
         try s.emit(s.address, from, b.finish());
     }
 
-    /// A datagram for the relayed address, from some peer on the internet.
+    /// Handles datagrams sent by a peer to the relayed address.
     fn fromPeer(s: *Server, from: rtc.IpAddress, data: []const u8) !void {
         const client = s.client orelse return;
         if (!s.permitted(from)) return;
@@ -142,7 +142,6 @@ test "connects and carries data through a TURN relay" {
     var offer: std.Io.Writer = .fixed(&offer_buffer);
     try a.createOffer(now, &offer);
 
-    // Gather until the relayed candidate appears, then signal without trickle.
     var relayed = false;
     for (0..200) |_| {
         while (a.pollTransmit(now, &buffer)) |t| {

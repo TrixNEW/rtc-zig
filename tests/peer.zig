@@ -128,7 +128,6 @@ const Network = struct {
         n.queue.deinit(testing.allocator);
     }
 
-    /// Offer from A, answer from B, candidates in the descriptions.
     fn negotiate(n: *Network) !void {
         var offer_buffer: [4096]u8 = undefined;
         var offer: std.Io.Writer = .fixed(&offer_buffer);
@@ -324,7 +323,6 @@ test "rejects a peer whose certificate does not match its description" {
     var offer_buffer: [4096]u8 = undefined;
     var offer: std.Io.Writer = .fixed(&offer_buffer);
     try n.a.peer.createOffer(n.now, &offer);
-    // Tamper with one digit of the fingerprint, as a forged description would.
     const text = offer.buffered();
     const at = std.mem.indexOf(u8, text, "sha-256 ").? + 8;
     text[at] = if (text[at] == '0') '1' else '0';
@@ -442,7 +440,7 @@ test "ICE restart keeps the connection and consent alive" {
     try testing.expect(!std.mem.eql(u8, &old_ufrag_b, n.b.peer.agent.localUfrag()));
     try deliversBothWays(&n, channels[0], "after restart");
 
-    // Consent now runs on the new credentials; outlive the 30 s expiry to prove it.
+    // Outlive the 30-second consent expiry to verify the new credentials are in use.
     const until = n.now + 40 * std.time.ns_per_s;
     while (n.now < until) _ = try n.step();
     try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());

@@ -212,7 +212,6 @@ test "a spoofed check cannot steal another client's route" {
         if (v.getState() == .connected and m.getState() == .connected) break;
     }
 
-    // V keeps working: its messages still reach its own server-side peer.
     const v = t.v.peer(t.links[0].client).?;
     try testing.expectEqual(rtc.Peer.State.connected, v.getState());
     for (0..20) |_| try v.send(t.links[0].channel, "still mine", false);
@@ -287,7 +286,6 @@ test "sharded runtimes share one port and keep each peer on its shard" {
         try a.setRemoteDescription(clients.now(), .answer, answer.buffered());
     }
 
-    // Each shard echoes what it receives; every offerer sends once connected.
     var echoed: usize = 0;
     var sent: [count]bool = @splat(false);
     const start = clients.now();
@@ -368,7 +366,7 @@ test "tasks posted from other threads run in order and wake the runtime" {
     for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Poster.run, .{ &rt, counters[i * per_thread ..][0..per_thread], io });
     defer for (threads) |t| t.join();
 
-    // A long timeout: without wakeups this would take minutes.
+    // Without wakeups, this timeout would make the test take minutes.
     const start = rt.now();
     while (done < counters.len) try rt.poll(60 * std.time.ns_per_s);
     try testing.expect(rt.now() - start < 10 * std.time.ns_per_s);

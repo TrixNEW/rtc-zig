@@ -157,8 +157,7 @@ pub const Receiver = struct {
         r.ready_head = 0;
     }
 
-    /// Whether the window grew enough since the last SACK that the peer,
-    /// which may be blocked on it, should hear about it now.
+    /// Whether the receive window has grown enough to notify a blocked peer.
     pub fn windowUpdateDue(r: *const Receiver, mtu: usize) bool {
         const open = r.window();
         if (open <= r.advertised) return false;
@@ -385,7 +384,6 @@ pub const Receiver = struct {
         r.assembly.clearRetainingCapacity();
     }
 
-    /// Completes the message around fragment `index` if every piece is present.
     fn reassemble(r: *Receiver, index: usize) Allocator.Error!void {
         const items = r.fragments.items;
         const f = items[index];
@@ -491,7 +489,6 @@ pub const Receiver = struct {
         }
     }
 
-    /// Frees the first `count` pending messages of `st` in one move.
     fn removePending(r: *Receiver, st: *Stream, count: usize) void {
         for (st.pending.items[0..count]) |p| {
             r.held -= p.data.len;

@@ -230,7 +230,7 @@ const PosixSocket = struct {
         var at: usize = 0;
         while (at < messages.len) {
             const n = @min(messages.len - at, batch.len);
-            // By pointer: the kernel reads each address after the loop is done.
+            // The kernel reads each address after the loop, so pass pointers.
             for (messages[at..][0..n], batch[0..n]) |*m, *o| o.* = .{ .address = &m.to, .data_ptr = m.data.ptr, .data_len = m.data.len };
             var sent: usize = 0;
             while (sent < n) {

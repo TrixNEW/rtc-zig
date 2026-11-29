@@ -12,12 +12,9 @@
 //! With `shards` (Linux), the answering side runs that many runtimes on one
 //! port, each on its own thread, and the offering side that many runtimes too.
 //!
-//! Flags: `--chacha20` prefers ChaCha20-Poly1305; `--crc32c` turns off RFC
-//! 9653 zero checksums, which the other implementations do not negotiate
-//! with themselves, so every packet carries a CRC32c as theirs do.
-//!
-//! `--chacha20` prefers ChaCha20-Poly1305, the suite unpatched libdatachannel
-//! negotiates with Mbed TLS's default order, for an equal-crypto comparison.
+//! `--chacha20` selects the suite used by unpatched libdatachannel for an
+//! equal-crypto comparison. `--crc32c` disables RFC 9653 zero checksums so
+//! every packet carries a CRC32c, as with the other implementations.
 
 const std = @import("std");
 const rtc = @import("rtc");
@@ -135,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
 const Side = struct {
     runtime: rtc.Runtime,
     peers: std.ArrayList(rtc.Runtime.Handle) = .empty,
-    /// Reliable and unreliable channel of each offerer peer.
+    /// Reliable and unreliable channels for each offerer peer.
     channels: std.ArrayList([2]rtc.Peer.Channel) = .empty,
 };
 
@@ -921,7 +918,6 @@ fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: 
             const c = &connections[churn_index % count];
             churn_index += 1;
             if (c.handle) |h| {
-                // Closed gracefully, and destroyed once the remote has agreed.
                 client.peer(h).?.close(now);
                 try closing.append(gpa, h);
                 stats.replaced += 1;

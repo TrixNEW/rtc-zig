@@ -271,7 +271,7 @@ pub const Client = struct {
         for (c.permissions.items, 0..) |p, i| {
             if (!net.sameHost(p.peer, peer) or p.peer.getPort() != peer.getPort()) continue;
             const index: u8 = @intCast(i);
-            // A permission the server refused or never answered is asked for again, slowly.
+            // Retry refused or unanswered permissions slowly.
             if (!p.installed and now >= p.retry_at and !c.pending(.permission, index)) {
                 c.permissions.items[i].retry_at = now + permission_retry;
                 try c.request(now, .permission, index, outbox);
@@ -300,7 +300,7 @@ pub const Client = struct {
     pub fn sendTo(c: *Client, now: u64, peer: IpAddress, data: []const u8, outbox: *net.Outbox) !void {
         if (c.state != .allocated) return;
         // Permissions are installed lazily; the first few checks may be dropped
-        // by the server until it is, and ICE retransmits them.
+        // by the server until they are installed; ICE retransmits them.
         _ = try c.permissionFor(now, peer, outbox);
         const space = try outbox.reserve(c.allocator, data.len + headroomFor(peer) + 4);
         @memcpy(space[c.headroom(peer)..][0..data.len], data);

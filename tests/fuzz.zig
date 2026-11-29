@@ -106,7 +106,6 @@ test "fuzz SDP and candidate parsing" {
     }
 }
 
-/// A connected pair of peers to aim garbage at.
 const Pair = struct {
     certificate: rtc.Certificate,
     a: *rtc.Peer,
@@ -263,7 +262,6 @@ test "fuzz unauthenticated sources are ignored" {
         if (std.mem.eql(u8, input, sample)) continue;
         pair.b.handleReceive(pair.now, rtc.socket_ip4, stranger, input);
         var sink: [rtc.max_datagram]u8 = undefined;
-        // Nothing may be sent to an address that never proved the ICE credentials.
         while (pair.b.pollTransmit(pair.now, &sink)) |t| {
             try testing.expect(!t.to.eql(&stranger));
             pair.a.handleReceive(pair.now, rtc.socket_ip4, pair.b_address, t.data);
@@ -313,8 +311,7 @@ const setup = struct {
 }.run;
 
 test "connection survives allocation failures mid-stream" {
-    // Allocation failures during traffic are handled by dropping work, never by
-    // leaking or corrupting state; the connection may fail but must clean up.
+    // The connection may fail after an allocation failure, but it must clean up.
     var prng = std.Random.DefaultPrng.init(10);
     for (0..40) |round| {
         var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 200 + round * 37 });

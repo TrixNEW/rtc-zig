@@ -251,7 +251,6 @@ pub const Agent = struct {
     }
 
     fn emit(a: *Agent, event: Event) void {
-        // The queue is drained by the owner after every call, so it stays tiny.
         a.events.append(a.allocator, event) catch {};
     }
 

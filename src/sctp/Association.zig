@@ -429,7 +429,7 @@ fn writeInit(w: *chunk.Writer, kind: chunk.Type, config: Config, tag: u32, tsn: 
 }
 
 fn queueStandalone(a: *Association, packet: []const u8) Allocator.Error!void {
-    // A flood of INITs must not grow this queue without bound.
+    // Bound the queue even during an INIT flood.
     if (a.standalone.items.len >= 8) return;
     const copy = try a.allocator.dupe(u8, packet);
     errdefer a.allocator.free(copy);
@@ -466,13 +466,13 @@ fn handleCookieEcho(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocat
         const same_local = cookie.local_tag == a.local_tag;
         const same_peer = cookie.peer_tag == a.peer_tag;
         if (!same_local and !same_peer and cookie.local_tie == a.local_tag and cookie.peer_tie == a.peer_tag) {
-            // Case A, a peer restart. Data channels cannot survive one, so give up cleanly.
+            // Case A: data channels cannot survive a peer restart.
             a.fail(.restarted);
             return false;
         }
         if (!same_local and same_peer and cookie.local_tie == 0 and cookie.peer_tie == 0) return false;
         if (!same_local) return false;
-        // Cases B and D: our tag matches, adopt the peer's tag from the cookie.
+        // Cases B and D: our tag matches, so adopt the peer's tag from the cookie.
         a.peer_tag = cookie.peer_tag;
     } else {
         a.local_tag = cookie.local_tag;

@@ -251,7 +251,6 @@ fn random(p: *Peer) std.Random {
 }
 
 fn emit(p: *Peer, event: Event) void {
-    // Events are drained by the caller after each call, so this stays small.
     p.events.append(p.allocator, event) catch switch (event) {
         .closed => |reason| p.lost_close = reason,
         else => {},

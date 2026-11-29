@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) void {
     integration.addOptions("options", options);
     const integration_tests = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
     test_step.dependOn(&integration_tests.step);
-    // `zig build fuzz --fuzz[=limit]` explores the coverage-guided targets in tests/fuzz.zig.
+    // Use `zig build fuzz --fuzz[=limit]` to explore the coverage-guided targets.
     b.step("fuzz", "Run the integration tests, which hold the fuzz targets").dependOn(&integration_tests.step);
 
     const driver = b.addExecutable(.{ .name = "interop", .root_module = executable(b, "interop/driver.zig", rtc, target, optimize) });

@@ -72,8 +72,7 @@ pub const Sender = struct {
     advanced_ack: u32,
     outstanding: std.Deque(Outstanding) = .empty,
     flight_size: usize = 0,
-    /// Outstanding chunks marked for retransmission, so the common case of
-    /// none needs no scan of the queue.
+    /// Number of chunks marked for retransmission; avoids scanning an idle queue.
     retransmits: usize = 0,
 
     mtu: usize,
@@ -98,8 +97,7 @@ pub const Sender = struct {
     limit: usize,
     forward_tsn_needed: bool = false,
     partial_reliability: bool = true,
-    /// Messages with a lifetime, queued or outstanding. While there are
-    /// none, expiry needs no scan of the retransmission queue.
+    /// Number of queued or outstanding messages with a lifetime, used to skip expiry scans.
     expiring: usize = 0,
     /// Streams whose buffered amount crossed below their threshold.
     low_events: std.ArrayList(u16) = .empty,
@@ -145,7 +143,7 @@ pub const Sender = struct {
         s.allocator.free(block[0 .. @sizeOf(Message) + m.data.len]);
     }
 
-    /// Drops one chunk's reference, freeing the message with its last chunk.
+    /// Frees a finished or abandoned message when its last chunk is released.
     fn release(s: *Sender, m: *Message) void {
         m.chunks -= 1;
         if (m.chunks == 0 and (m.fullySent() or m.abandoned)) s.destroy(m);

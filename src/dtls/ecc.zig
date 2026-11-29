@@ -231,7 +231,6 @@ test "ECDH agrees on every supported group" {
 
         try testing.expectEqual(0, mbedtls_ecdh_gen_public(&grp, &d_a, &q_a, testRng, &prng));
         try testing.expectEqual(0, mbedtls_ecdh_gen_public(&grp, &d_b, &q_b, testRng, &prng));
-        // Mbed TLS's own check accepts what the Zig side produced.
         try testing.expectEqual(0, c.mbedtls_ecp_check_pubkey(&grp, &q_a));
         try testing.expectEqual(0, mbedtls_ecdh_compute_shared(&grp, &z_a, &q_b, &d_a, null, null));
         try testing.expectEqual(0, mbedtls_ecdh_compute_shared(&grp, &z_b, &q_a, &d_b, null, null));
