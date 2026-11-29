@@ -1,5 +1,6 @@
 //! Incoming side of an association: TSN tracking for SACKs, fragment
-//! reassembly, per-stream ordering, and FORWARD-TSN handling. Memory held
+//! reassembly by TSN (DATA) or by message and FSN (I-DATA, RFC 8260),
+//! per-stream ordering, and FORWARD-TSN handling. Memory held
 //! for undelivered data is bounded by the advertised receive window, with a
 //! small overcommit for the chunk that lets delivery progress.
 
@@ -14,6 +15,9 @@ const atOrBefore = chunk.atOrBefore;
 const max_tsn_window = 1 << 16;
 const max_ranges = 128;
 const max_duplicates = 16;
+/// I-DATA messages under reassembly at once. A sender has one in progress
+/// per stream and direction; loss can leave a few more open.
+const partial_limit = 256;
 /// Roughly what an undelivered message costs beyond its payload: its ready
 /// entry and the association's event slot.
 pub const message_overhead = 64;
@@ -23,22 +27,41 @@ const Range = struct { start: u32, end: u32 };
 const Fragment = struct {
     tsn: u32,
     stream: u16,
-    ssn: u16,
+    mid: u32,
+    fsn: u32 = 0,
     ppid: u32,
     flags: chunk.DataFlags,
     data: []u8,
+
+    fn chunkData(f: Fragment) chunk.Data {
+        return .{ .flags = f.flags, .tsn = f.tsn, .stream = f.stream, .mid = f.mid, .fsn = f.fsn, .ppid = f.ppid, .payload = f.data };
+    }
 };
 
 const Pending = struct {
-    ssn: u16,
+    mid: u32,
     ppid: u32,
     data: []u8,
 };
 
 const Stream = struct {
-    next_ssn: u16 = 0,
-    /// Complete ordered messages waiting for an earlier SSN, sorted by SSN.
+    /// SSN of the next ordered message, or its MID with I-DATA.
+    next_mid: u32 = 0,
+    /// Complete ordered messages waiting for an earlier one, in order.
     pending: std.ArrayList(Pending) = .empty,
+};
+
+/// An I-DATA message being reassembled: fragments below `next_fsn` are
+/// joined, later ones wait in `later`, sorted by FSN.
+const Partial = struct {
+    ppid: u32 = 0,
+    joined: std.ArrayList(u8) = .empty,
+    next_fsn: u32 = 0,
+    end_fsn: ?u32 = null,
+    later: std.ArrayList(Piece) = .empty,
+
+    const Key = struct { stream: u16, unordered: bool, mid: u32 };
+    const Piece = struct { fsn: u32, data: []u8 };
 };
 
 pub const Delivery = struct {
@@ -47,10 +70,18 @@ pub const Delivery = struct {
     data: []const u8,
 };
 
-pub const Outcome = enum { accepted, duplicate, dropped };
+pub const Outcome = enum {
+    accepted,
+    duplicate,
+    dropped,
+    /// Malformed in a way that ends the association.
+    invalid,
+};
 
 pub const Receiver = struct {
     allocator: Allocator,
+    /// I-DATA was negotiated: messages carry 32-bit MIDs and FSNs.
+    interleaving: bool,
     cumulative_tsn: u32,
     ranges: std.ArrayList(Range) = .empty,
     duplicates: [max_duplicates]u32 = undefined,
@@ -81,19 +112,24 @@ pub const Receiver = struct {
     assembly: std.ArrayList(u8) = .empty,
     assembling: ?Assembly = null,
 
+    partials: std.AutoArrayHashMapUnmanaged(Partial.Key, Partial) = .empty,
+    /// Out-of-order I-DATA fragments held across all partial messages.
+    pieces: usize = 0,
+
     const Ready = struct { stream: u16, ppid: u32, offset: usize, len: usize };
 
     const Assembly = struct {
         stream: u16,
-        ssn: u16,
+        mid: u32,
         ppid: u32,
         unordered: bool,
         last_tsn: u32,
     };
 
-    pub fn init(allocator: Allocator, peer_initial_tsn: u32, limit: usize) Receiver {
+    pub fn init(allocator: Allocator, peer_initial_tsn: u32, limit: usize, interleaving: bool) Receiver {
         return .{
             .allocator = allocator,
+            .interleaving = interleaving,
             .cumulative_tsn = peer_initial_tsn -% 1,
             .limit = limit,
             .advertised = @intCast(@min(limit, std.math.maxInt(u32))),
@@ -130,6 +166,30 @@ pub const Receiver = struct {
         r.ready.deinit(r.allocator);
         r.ready_bytes.deinit(r.allocator);
         r.assembly.deinit(r.allocator);
+        for (r.partials.values()) |*partial| r.freePartial(partial);
+        r.partials.deinit(r.allocator);
+    }
+
+    fn freePartial(r: *Receiver, partial: *Partial) void {
+        r.held -= partial.joined.items.len;
+        partial.joined.deinit(r.allocator);
+        for (partial.later.items) |piece| {
+            r.held -= piece.data.len;
+            r.allocator.free(piece.data);
+        }
+        r.pieces -= partial.later.items.len;
+        partial.later.deinit(r.allocator);
+    }
+
+    /// Message sequence comparisons: 16-bit SSNs for DATA, 32-bit MIDs for I-DATA.
+    fn seqBefore(r: *const Receiver, a: u32, b: u32) bool {
+        if (r.interleaving) return before(a, b);
+        return before(@as(u16, @truncate(a)), @as(u16, @truncate(b)));
+    }
+
+    fn seqNext(r: *const Receiver, a: u32) u32 {
+        if (r.interleaving) return a +% 1;
+        return @as(u16, @truncate(a)) +% 1;
     }
 
     /// Bytes charged against the window. Undelivered messages cost a fixed
@@ -252,7 +312,8 @@ pub const Receiver = struct {
             try r.deferred_chunks.append(r.allocator, .{
                 .tsn = tsn,
                 .stream = data.stream,
-                .ssn = data.ssn,
+                .mid = data.mid,
+                .fsn = data.fsn,
                 .ppid = data.ppid,
                 .flags = data.flags,
                 .data = copy,
@@ -260,8 +321,7 @@ pub const Receiver = struct {
             r.held += copy.len;
             return .accepted;
         }
-        try r.process(data);
-        return .accepted;
+        return r.process(data);
     }
 
     /// Acknowledges a chunk without keeping its data, for DATA on a stream
@@ -285,10 +345,15 @@ pub const Receiver = struct {
         // Any ordered chunk may end up pending, fragmented ones included;
         // only the next SSN, which can always be delivered, gets past a full count.
         if (!data.flags.unordered and r.pending_count >= limit) {
-            const next_ssn = if (r.streams.getPtr(data.stream)) |st| st.next_ssn else 0;
-            if (data.ssn != next_ssn) return false;
+            const next_mid = if (r.streams.getPtr(data.stream)) |st| st.next_mid else 0;
+            if (data.mid != next_mid) return false;
         }
         if (data.flags.begin and data.flags.end) return true;
+        if (r.interleaving) {
+            const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
+            const partial = r.partials.getPtr(key) orelse return r.partials.count() < partial_limit and r.pieces < limit;
+            return data.fsn == partial.next_fsn or r.pieces < limit;
+        }
         if (r.assembling) |a| {
             if (data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream) return true;
         }
@@ -302,13 +367,18 @@ pub const Receiver = struct {
         return std.mem.indexOfScalar(u16, r.deferred_streams.items, stream) != null;
     }
 
-    fn process(r: *Receiver, data: chunk.Data) Allocator.Error!void {
+    fn process(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
         if (data.flags.begin and data.flags.end) {
-            if (data.flags.unordered) return r.deliver(data.stream, data.ppid, &.{data.payload});
-            return r.ordered(data.stream, data.ssn, data.ppid, &.{data.payload});
+            if (data.flags.unordered) {
+                try r.deliver(data.stream, data.ppid, &.{data.payload});
+            } else {
+                try r.ordered(data.stream, data.mid, data.ppid, &.{data.payload});
+            }
+            return .accepted;
         }
+        if (r.interleaving) return r.processFragment(data);
 
-        if (try r.assemble(data)) return;
+        if (try r.assemble(data)) return .accepted;
 
         const copy = try r.allocator.dupe(u8, data.payload);
         errdefer r.allocator.free(copy);
@@ -317,13 +387,68 @@ pub const Receiver = struct {
         try r.fragments.insert(r.allocator, index, .{
             .tsn = data.tsn,
             .stream = data.stream,
-            .ssn = data.ssn,
+            .mid = data.mid,
             .ppid = data.ppid,
             .flags = data.flags,
             .data = copy,
         });
         r.held += copy.len;
         try r.reassemble(index);
+        return .accepted;
+    }
+
+    /// Adds an I-DATA fragment to its message, found by stream, U bit, and
+    /// MID rather than by TSN (RFC 8260 section 2.2.3).
+    fn processFragment(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
+        const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
+        const entry = try r.partials.getOrPut(r.allocator, key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const partial = entry.value_ptr;
+
+        // Fragments must agree on where the message ends.
+        if (data.flags.end) {
+            if (partial.end_fsn) |end| if (end != data.fsn) return .invalid;
+            if (data.fsn < partial.next_fsn) return .invalid;
+            if (partial.later.items.len > 0 and partial.later.items[partial.later.items.len - 1].fsn > data.fsn) return .invalid;
+            partial.end_fsn = data.fsn;
+        } else if (partial.end_fsn) |end| if (data.fsn >= end) return .invalid;
+        if (data.flags.begin) partial.ppid = data.ppid;
+
+        if (data.fsn < partial.next_fsn) return .accepted;
+        if (data.fsn == partial.next_fsn) {
+            try partial.joined.appendSlice(r.allocator, data.payload);
+            r.held += data.payload.len;
+            partial.next_fsn += 1;
+            while (partial.later.items.len > 0 and partial.later.items[0].fsn == partial.next_fsn) {
+                const piece = partial.later.items[0];
+                // The bytes stay held, moving from the piece into `joined`.
+                try partial.joined.appendSlice(r.allocator, piece.data);
+                _ = partial.later.orderedRemove(0);
+                r.allocator.free(piece.data);
+                r.pieces -= 1;
+                partial.next_fsn += 1;
+            }
+        } else {
+            var index: usize = 0;
+            while (index < partial.later.items.len and partial.later.items[index].fsn < data.fsn) index += 1;
+            if (index < partial.later.items.len and partial.later.items[index].fsn == data.fsn) return .accepted;
+            const copy = try r.allocator.dupe(u8, data.payload);
+            errdefer r.allocator.free(copy);
+            try partial.later.insert(r.allocator, index, .{ .fsn = data.fsn, .data = copy });
+            r.held += copy.len;
+            r.pieces += 1;
+        }
+
+        const end = partial.end_fsn orelse return .accepted;
+        if (partial.next_fsn != end +% 1) return .accepted;
+        var done = r.partials.fetchSwapRemove(key).?.value;
+        defer r.freePartial(&done);
+        if (key.unordered) {
+            try r.deliver(key.stream, done.ppid, &.{done.joined.items});
+        } else {
+            try r.ordered(key.stream, key.mid, done.ppid, &.{done.joined.items});
+        }
+        return .accepted;
     }
 
     /// Takes a fragment into the in-order assembly when it continues or starts
@@ -331,7 +456,7 @@ pub const Receiver = struct {
     fn assemble(r: *Receiver, data: chunk.Data) Allocator.Error!bool {
         if (r.assembling) |*a| {
             const continues = data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream and
-                data.flags.unordered == a.unordered and (a.unordered or data.ssn == a.ssn);
+                data.flags.unordered == a.unordered and (a.unordered or data.mid == a.mid);
             if (!continues) {
                 try r.spillAssembly();
                 return false;
@@ -352,7 +477,7 @@ pub const Receiver = struct {
         r.held += data.payload.len;
         r.assembling = .{
             .stream = data.stream,
-            .ssn = data.ssn,
+            .mid = data.mid,
             .ppid = data.ppid,
             .unordered = data.flags.unordered,
             .last_tsn = data.tsn,
@@ -367,7 +492,7 @@ pub const Receiver = struct {
         if (a.unordered) {
             try r.deliver(a.stream, a.ppid, &.{r.assembly.items});
         } else {
-            try r.ordered(a.stream, a.ssn, a.ppid, &.{r.assembly.items});
+            try r.ordered(a.stream, a.mid, a.ppid, &.{r.assembly.items});
         }
         r.assembly.clearRetainingCapacity();
     }
@@ -383,7 +508,7 @@ pub const Receiver = struct {
         try r.fragments.insert(r.allocator, index, .{
             .tsn = a.last_tsn,
             .stream = a.stream,
-            .ssn = a.ssn,
+            .mid = a.mid,
             .ppid = a.ppid,
             .flags = .{ .begin = true, .unordered = a.unordered },
             .data = copy,
@@ -435,14 +560,14 @@ pub const Receiver = struct {
         if (f.flags.unordered) {
             try r.deliver(f.stream, items[first].ppid, parts);
         } else {
-            try r.ordered(f.stream, f.ssn, items[first].ppid, parts);
+            try r.ordered(f.stream, f.mid, items[first].ppid, parts);
         }
         r.removeFragments(first, last + 1);
     }
 
     fn sameMessage(a: Fragment, b: Fragment) bool {
         return a.stream == b.stream and a.flags.unordered == b.flags.unordered and
-            (a.flags.unordered or a.ssn == b.ssn);
+            (a.flags.unordered or a.mid == b.mid);
     }
 
     fn removeFragments(r: *Receiver, start: usize, end: usize) void {
@@ -453,18 +578,18 @@ pub const Receiver = struct {
         r.fragments.replaceRangeAssumeCapacity(start, end - start, &.{});
     }
 
-    fn ordered(r: *Receiver, id: u16, ssn: u16, ppid: u32, parts: []const []const u8) Allocator.Error!void {
+    fn ordered(r: *Receiver, id: u16, mid: u32, ppid: u32, parts: []const []const u8) Allocator.Error!void {
         const entry = try r.streams.getOrPut(r.allocator, id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const st = entry.value_ptr;
 
-        if (ssn == st.next_ssn) {
+        if (mid == st.next_mid) {
             try r.deliver(id, ppid, parts);
-            st.next_ssn +%= 1;
+            st.next_mid = r.seqNext(st.next_mid);
             return r.flushPending(id, st);
         }
-        // An SSN behind the expected one belongs to a message skipped by FORWARD-TSN.
-        if (before(ssn, st.next_ssn)) return;
+        // Behind the expected one: a message skipped by FORWARD-TSN.
+        if (r.seqBefore(mid, st.next_mid)) return;
 
         var len: usize = 0;
         for (parts) |p| len += p.len;
@@ -476,12 +601,12 @@ pub const Receiver = struct {
             at += p.len;
         }
         var index: usize = 0;
-        while (index < st.pending.items.len and before(st.pending.items[index].ssn, ssn)) index += 1;
-        if (index < st.pending.items.len and st.pending.items[index].ssn == ssn) {
+        while (index < st.pending.items.len and r.seqBefore(st.pending.items[index].mid, mid)) index += 1;
+        if (index < st.pending.items.len and st.pending.items[index].mid == mid) {
             r.allocator.free(copy);
             return;
         }
-        try st.pending.insert(r.allocator, index, .{ .ssn = ssn, .ppid = ppid, .data = copy });
+        try st.pending.insert(r.allocator, index, .{ .mid = mid, .ppid = ppid, .data = copy });
         r.held += len;
         r.pending_count += 1;
     }
@@ -490,9 +615,9 @@ pub const Receiver = struct {
         var count: usize = 0;
         defer r.removePending(st, count);
         for (st.pending.items) |p| {
-            if (p.ssn != st.next_ssn) break;
+            if (p.mid != st.next_mid) break;
             try r.deliver(id, p.ppid, &.{p.data});
-            st.next_ssn +%= 1;
+            st.next_mid = r.seqNext(st.next_mid);
             count += 1;
         }
     }
@@ -506,7 +631,8 @@ pub const Receiver = struct {
         r.pending_count -= count;
     }
 
-    /// Applies FORWARD-TSN (RFC 3758 section 3.6).
+    /// Applies FORWARD-TSN (RFC 3758 section 3.6) or I-FORWARD-TSN (RFC 8260
+    /// section 2.3.1).
     pub fn forward(r: *Receiver, f: *const chunk.ForwardTsn) Allocator.Error!void {
         const new_cum = f.new_cumulative_tsn;
         if (!before(r.cumulative_tsn, new_cum)) return;
@@ -531,18 +657,20 @@ pub const Receiver = struct {
             r.assembling = null;
         };
 
-        for (0..f.streams.len / 4) |i| {
+        for (0..f.count()) |i| {
             const e = f.entry(i);
+            if (r.interleaving) r.dropPartials(e);
+            if (e.unordered) continue;
             const st = r.streams.getPtr(e.stream) orelse {
                 const entry = try r.streams.getOrPut(r.allocator, e.stream);
-                entry.value_ptr.* = .{ .next_ssn = e.ssn +% 1 };
+                entry.value_ptr.* = .{ .next_mid = r.seqNext(e.mid) };
                 continue;
             };
-            if (before(e.ssn, st.next_ssn)) continue;
-            // Complete messages up to the skipped SSN are still delivered, in order.
+            if (r.seqBefore(e.mid, st.next_mid)) continue;
+            // Complete messages up to the skipped one are still delivered, in order.
             var count: usize = 0;
             for (st.pending.items) |p| {
-                if (!atOrBefore(p.ssn, e.ssn)) break;
+                if (r.seqBefore(e.mid, p.mid)) break;
                 r.deliver(e.stream, p.ppid, &.{p.data}) catch |err| {
                     r.removePending(st, count);
                     return err;
@@ -550,17 +678,32 @@ pub const Receiver = struct {
                 count += 1;
             }
             r.removePending(st, count);
-            st.next_ssn = e.ssn +% 1;
+            st.next_mid = r.seqNext(e.mid);
             try r.flushPending(e.stream, st);
         }
         try r.completeDeferred();
+    }
+
+    /// Discards the partial messages an I-FORWARD-TSN entry skips: those on
+    /// its stream and direction up to its MID.
+    fn dropPartials(r: *Receiver, e: chunk.ForwardTsn.Entry) void {
+        var i: usize = 0;
+        while (i < r.partials.count()) {
+            const key = r.partials.keys()[i];
+            if (key.stream == e.stream and key.unordered == e.unordered and !before(e.mid, key.mid)) {
+                r.freePartial(&r.partials.values()[i]);
+                r.partials.swapRemoveAt(i);
+                continue;
+            }
+            i += 1;
+        }
     }
 
     /// Starts an incoming stream reset once every TSN up to `last_tsn` has
     /// arrived. Returns true if it was applied immediately.
     pub fn requestReset(r: *Receiver, last_tsn: u32, streams: []const u16) Allocator.Error!bool {
         if (atOrBefore(last_tsn, r.cumulative_tsn)) {
-            try r.applyReset(streams);
+            r.applyReset(streams);
             return true;
         }
         if (r.deferred_last_tsn == null) {
@@ -580,7 +723,7 @@ pub const Receiver = struct {
         const last = r.deferred_last_tsn orelse return;
         if (before(r.cumulative_tsn, last)) return;
         r.deferred_last_tsn = null;
-        try r.applyReset(r.deferred_streams.items);
+        r.applyReset(r.deferred_streams.items);
 
         const replay = try r.deferred_chunks.toOwnedSlice(r.allocator);
         defer r.allocator.free(replay);
@@ -589,26 +732,36 @@ pub const Receiver = struct {
                 return before(a.tsn, b.tsn);
             }
         }.lessThan);
-        for (replay) |f| {
+        for (replay, 0..) |f, i| {
+            errdefer for (replay[i + 1 ..]) |rest| {
+                r.held -= rest.data.len;
+                r.allocator.free(rest.data);
+            };
             defer r.allocator.free(f.data);
             r.held -= f.data.len;
-            try r.process(.{ .flags = f.flags, .tsn = f.tsn, .stream = f.stream, .ssn = f.ssn, .ppid = f.ppid, .payload = f.data });
+            // These passed the checks once already; one that now fails to
+            // fit its message is dropped rather than ending the association late.
+            _ = try r.process(f.chunkData());
         }
     }
 
-    fn applyReset(r: *Receiver, streams: []const u16) Allocator.Error!void {
-        if (streams.len == 0) {
-            for (r.streams.values()) |*st| r.clearStream(st);
-            return;
+    fn applyReset(r: *Receiver, streams: []const u16) void {
+        for (r.streams.keys(), r.streams.values()) |id, *st| {
+            if (streams.len != 0 and std.mem.indexOfScalar(u16, streams, id) == null) continue;
+            r.removePending(st, st.pending.items.len);
+            st.next_mid = 0;
         }
-        for (streams) |id| {
-            if (r.streams.getPtr(id)) |st| r.clearStream(st);
+        // Both MID counters restart with the stream (RFC 8260 section 2.3.2).
+        var i: usize = 0;
+        while (i < r.partials.count()) {
+            const id = r.partials.keys()[i].stream;
+            if (streams.len == 0 or std.mem.indexOfScalar(u16, streams, id) != null) {
+                r.freePartial(&r.partials.values()[i]);
+                r.partials.swapRemoveAt(i);
+                continue;
+            }
+            i += 1;
         }
-    }
-
-    fn clearStream(r: *Receiver, st: *Stream) void {
-        r.removePending(st, st.pending.items.len);
-        st.next_ssn = 0;
     }
 
     /// Writes a SACK chunk and clears the duplicate list.
@@ -643,13 +796,13 @@ pub const Receiver = struct {
 const testing = std.testing;
 
 fn dataChunk(tsn: u32, ssn: u16, flags: chunk.DataFlags, payload: []const u8) chunk.Data {
-    return .{ .flags = flags, .tsn = tsn, .stream = 1, .ssn = ssn, .ppid = 53, .payload = payload };
+    return .{ .flags = flags, .tsn = tsn, .stream = 1, .mid = ssn, .ppid = 53, .payload = payload };
 }
 
 const whole: chunk.DataFlags = .{ .begin = true, .end = true };
 
 test "orders messages and reports gaps across TSN wraparound" {
-    var r = Receiver.init(testing.allocator, 0xFFFF_FFFE, 1 << 20);
+    var r = Receiver.init(testing.allocator, 0xFFFF_FFFE, 1 << 20, false);
     defer r.deinit();
 
     try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(0xFFFF_FFFF, 1, whole, "b")));
@@ -675,7 +828,7 @@ test "orders messages and reports gaps across TSN wraparound" {
 }
 
 test "reassembles fragments out of order" {
-    var r = Receiver.init(testing.allocator, 10, 1 << 20);
+    var r = Receiver.init(testing.allocator, 10, 1 << 20, false);
     defer r.deinit();
     _ = try r.receive(dataChunk(12, 0, .{ .end = true }, "lo"));
     _ = try r.receive(dataChunk(10, 0, .{ .begin = true }, "he"));
@@ -686,7 +839,7 @@ test "reassembles fragments out of order" {
 }
 
 test "forward TSN skips abandoned messages" {
-    var r = Receiver.init(testing.allocator, 100, 1 << 20);
+    var r = Receiver.init(testing.allocator, 100, 1 << 20, false);
     defer r.deinit();
     _ = try r.receive(dataChunk(100, 0, .{ .begin = true }, "partial"));
     _ = try r.receive(dataChunk(102, 2, whole, "third"));
@@ -705,7 +858,7 @@ test "forward TSN skips abandoned messages" {
 }
 
 test "drops data beyond the receive window" {
-    var r = Receiver.init(testing.allocator, 1, 4);
+    var r = Receiver.init(testing.allocator, 1, 4, false);
     defer r.deinit();
     try testing.expectEqual(Outcome.dropped, try r.receive(dataChunk(3, 2, whole, "toolarge")));
     try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(1, 0, whole, "next in line")));
@@ -713,7 +866,7 @@ test "drops data beyond the receive window" {
 }
 
 test "deferred reset replays data for the new stream" {
-    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    var r = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer r.deinit();
     _ = try r.receive(dataChunk(1, 0, whole, "old0"));
     try testing.expect(!try r.requestReset(2, &.{1}));
@@ -727,7 +880,7 @@ test "deferred reset replays data for the new stream" {
 }
 
 test "in-order fragments assemble without per-fragment copies" {
-    var r = Receiver.init(testing.allocator, 50, 1 << 20);
+    var r = Receiver.init(testing.allocator, 50, 1 << 20, false);
     defer r.deinit();
     _ = try r.receive(dataChunk(50, 0, .{ .begin = true }, "ab"));
     _ = try r.receive(dataChunk(51, 0, .{}, "cd"));
@@ -738,7 +891,7 @@ test "in-order fragments assemble without per-fragment copies" {
 }
 
 test "an interrupted assembly still completes after a gap" {
-    var r = Receiver.init(testing.allocator, 50, 1 << 20);
+    var r = Receiver.init(testing.allocator, 50, 1 << 20, false);
     defer r.deinit();
     _ = try r.receive(dataChunk(50, 0, .{ .begin = true }, "ab"));
     _ = try r.receive(dataChunk(51, 0, .{}, "cd"));
@@ -751,7 +904,7 @@ test "an interrupted assembly still completes after a gap" {
 }
 
 test "a peer ignoring the window cannot grow memory past the hard limit" {
-    var r = Receiver.init(testing.allocator, 1, 4096);
+    var r = Receiver.init(testing.allocator, 1, 4096, false);
     defer r.deinit();
     var payload: [1000]u8 = undefined;
     @memset(&payload, 'x');
@@ -761,7 +914,7 @@ test "a peer ignoring the window cannot grow memory past the hard limit" {
     try testing.expect(r.held <= r.hardLimit());
 
     // Whole ordered messages that wait forever for SSN 0.
-    var s = Receiver.init(testing.allocator, 1, 4096);
+    var s = Receiver.init(testing.allocator, 1, 4096, false);
     defer s.deinit();
     tsn = 1;
     while (tsn < 2000) : (tsn += 1) _ = try s.receive(dataChunk(tsn, @intCast(tsn), whole, &payload));
@@ -770,14 +923,14 @@ test "a peer ignoring the window cannot grow memory past the hard limit" {
 }
 
 test "tiny fragments within the window stay bounded in count" {
-    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    var r = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer r.deinit();
     // Out of order, so none of them can join the in-order assembly.
     var tsn: u32 = 3;
     while (tsn < 60_000) : (tsn += 1) _ = try r.receive(dataChunk(tsn, 0, .{}, "m"));
     try testing.expect(r.fragments.items.len <= r.countLimit());
 
-    var s = Receiver.init(testing.allocator, 1, 1 << 20);
+    var s = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer s.deinit();
     tsn = 60_000;
     while (tsn > 2) : (tsn -= 1) _ = try s.receive(dataChunk(tsn, @intCast(tsn % 65536), whole, "z"));
@@ -786,7 +939,7 @@ test "tiny fragments within the window stay bounded in count" {
 
 test "a large message completes once a slow application drains" {
     const limit = 1 << 20;
-    var r = Receiver.init(testing.allocator, 1, limit);
+    var r = Receiver.init(testing.allocator, 1, limit, false);
     defer r.deinit();
     // The application has left a full window of messages undelivered.
     var filler: [1024]u8 = undefined;
@@ -820,7 +973,7 @@ test "a large message completes once a slow application drains" {
                 while (r.pollDelivery()) |_| {}
                 drained = true;
             },
-            .duplicate => unreachable,
+            .duplicate, .invalid => unreachable,
         }
     }
     var last: ?Delivery = null;
@@ -831,7 +984,7 @@ test "a large message completes once a slow application drains" {
 
 test "undelivered tiny messages are charged an overhead each" {
     const limit = 64 * 1024;
-    var r = Receiver.init(testing.allocator, 1, limit);
+    var r = Receiver.init(testing.allocator, 1, limit, false);
     defer r.deinit();
     var tsn: u32 = 1;
     var accepted: usize = 0;
@@ -843,7 +996,7 @@ test "undelivered tiny messages are charged an overhead each" {
 }
 
 test "fragmented ordered messages cannot get past the pending count" {
-    var r = Receiver.init(testing.allocator, 1, 1 << 20);
+    var r = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer r.deinit();
     // Two-fragment messages with SSN 1, 2, 3, ..., while SSN 0 never comes.
     var tsn: u32 = 1;
@@ -857,4 +1010,77 @@ test "fragmented ordered messages cannot get past the pending count" {
     // The message everything waits for is still taken.
     _ = try r.receive(dataChunk(tsn, 0, whole, "zero"));
     try testing.expectEqualStrings("zero", r.pollDelivery().?.data);
+}
+
+/// Recounts every byte the receiver holds, which must match `held`.
+fn expectHeldMatches(r: *const Receiver) !void {
+    var total: usize = 0;
+    for (r.fragments.items) |f| total += f.data.len;
+    for (r.deferred_chunks.items) |f| total += f.data.len;
+    for (r.streams.values()) |st| for (st.pending.items) |p| {
+        total += p.data.len;
+    };
+    if (r.assembling != null) total += r.assembly.items.len;
+    var pieces: usize = 0;
+    for (r.partials.values()) |partial| {
+        total += partial.joined.items.len;
+        for (partial.later.items) |piece| total += piece.data.len;
+        pieces += partial.later.items.len;
+    }
+    try testing.expectEqual(total, r.held);
+    try testing.expectEqual(pieces, r.pieces);
+    try testing.expect(r.partials.count() <= partial_limit);
+    try testing.expect(r.pieces <= r.countLimit());
+    try testing.expect(r.used() <= r.hardLimit() + 2048);
+}
+
+test "random I-DATA and DATA traffic keeps the receiver's accounting exact" {
+    var prng = std.Random.DefaultPrng.init(0x1da7a);
+    const random = prng.random();
+    var payload: [1200]u8 = undefined;
+    for ([_]bool{ true, false }) |interleaving| {
+        for (0..40) |_| {
+            var r = Receiver.init(testing.allocator, random.int(u32), 64 * 1024, interleaving);
+            defer r.deinit();
+            for (0..3000) |_| {
+                switch (random.uintLessThan(u8, 20)) {
+                    0 => {
+                        // Skip ahead, abandoning whatever is in progress.
+                        var value: [12]u8 = undefined;
+                        std.mem.writeInt(u32, value[0..4], r.cumulative_tsn +% random.uintLessThan(u32, 40), .big);
+                        std.mem.writeInt(u16, value[4..6], random.uintLessThan(u16, 3), .big);
+                        if (interleaving) {
+                            std.mem.writeInt(u16, value[6..8], random.uintLessThan(u16, 2), .big);
+                            std.mem.writeInt(u32, value[8..12], random.uintLessThan(u32, 8), .big);
+                        }
+                        const kind: chunk.Type = if (interleaving) .iforward_tsn else .forward_tsn;
+                        const f = try chunk.ForwardTsn.parse(.{ .type = kind, .flags = 0, .value = value[0..if (interleaving) 12 else 8] });
+                        try r.forward(&f);
+                    },
+                    1 => while (r.pollDelivery()) |_| {},
+                    2 => _ = try r.requestReset(r.cumulative_tsn +% random.uintLessThan(u32, 4), &.{random.uintLessThan(u16, 3)}),
+                    else => {
+                        const flags: chunk.DataFlags = @bitCast(@as(u8, random.int(u4)));
+                        const len = 1 + random.uintLessThan(usize, payload.len);
+                        random.bytes(payload[0..len]);
+                        const data: chunk.Data = .{
+                            .flags = flags,
+                            .tsn = r.cumulative_tsn +% 1 +% random.uintLessThan(u32, 24),
+                            .stream = random.uintLessThan(u16, 3),
+                            .mid = random.uintLessThan(u32, 8),
+                            .fsn = if (flags.begin) 0 else 1 + random.uintLessThan(u32, 6),
+                            .ppid = 53,
+                            .payload = payload[0..len],
+                        };
+                        if (try r.receive(data) == .invalid) {
+                            try testing.expect(interleaving);
+                            break;
+                        }
+                    },
+                }
+                try r.completeDeferred();
+                try expectHeldMatches(&r);
+            }
+        }
+    }
 }

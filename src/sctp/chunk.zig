@@ -1,9 +1,11 @@
-//! SCTP packet and chunk encoding (RFC 9260 section 3, RFC 3758, RFC 6525).
+//! SCTP packet and chunk encoding (RFC 9260 section 3, RFC 3758, RFC 6525,
+//! RFC 8260).
 
 const std = @import("std");
 
 pub const common_header_len = 12;
 pub const data_header_len = 16;
+pub const idata_header_len = 20;
 
 const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
 
@@ -21,8 +23,10 @@ pub const Type = enum(u8) {
     cookie_echo = 10,
     cookie_ack = 11,
     shutdown_complete = 14,
+    idata = 64,
     reconfig = 130,
     forward_tsn = 192,
+    iforward_tsn = 194,
     _,
 };
 
@@ -136,11 +140,14 @@ pub const ParameterIterator = struct {
     }
 };
 
+/// A DATA or I-DATA chunk. `mid` holds the SSN of a DATA chunk; `fsn` is
+/// only meaningful for I-DATA, where the first fragment carries the PPID instead.
 pub const Data = struct {
     flags: DataFlags,
     tsn: u32,
     stream: u16,
-    ssn: u16,
+    mid: u32,
+    fsn: u32 = 0,
     ppid: u32,
     payload: []const u8,
 
@@ -152,9 +159,27 @@ pub const Data = struct {
             .flags = @bitCast(chunk.flags),
             .tsn = std.mem.readInt(u32, v[0..4], .big),
             .stream = std.mem.readInt(u16, v[4..6], .big),
-            .ssn = std.mem.readInt(u16, v[6..8], .big),
+            .mid = std.mem.readInt(u16, v[6..8], .big),
             .ppid = std.mem.readInt(u32, v[8..12], .big),
             .payload = v[12..],
+        };
+    }
+
+    pub fn parseInterleaved(chunk: Chunk) ParseError!Data {
+        if (chunk.value.len <= 16) return error.InvalidPacket;
+        const v = chunk.value;
+        const flags: DataFlags = @bitCast(chunk.flags);
+        const field = std.mem.readInt(u32, v[12..16], .big);
+        // Only the first fragment has FSN 0, and it carries the PPID in its place.
+        if (!flags.begin and field == 0) return error.InvalidPacket;
+        return .{
+            .flags = flags,
+            .tsn = std.mem.readInt(u32, v[0..4], .big),
+            .stream = std.mem.readInt(u16, v[4..6], .big),
+            .mid = std.mem.readInt(u32, v[8..12], .big),
+            .fsn = if (flags.begin) 0 else field,
+            .ppid = if (flags.begin) field else 0,
+            .payload = v[16..],
         };
     }
 };
@@ -167,6 +192,8 @@ pub const Init = struct {
     initial_tsn: u32,
     forward_tsn: bool = false,
     reconfig: bool = false,
+    interleaving: bool = false,
+    iforward_tsn: bool = false,
     zero_checksum: bool = false,
     cookie: ?[]const u8 = null,
 
@@ -193,6 +220,8 @@ pub const Init = struct {
                 .supported_extensions => for (value) |t| switch (@as(Type, @fromBackingInt(@intCast(t)))) {
                     .forward_tsn => init.forward_tsn = true,
                     .reconfig => init.reconfig = true,
+                    .idata => init.interleaving = true,
+                    .iforward_tsn => init.iforward_tsn = true,
                     else => {},
                 },
                 else => {
@@ -237,19 +266,38 @@ pub const Sack = struct {
     }
 };
 
+/// A FORWARD-TSN or I-FORWARD-TSN chunk. FORWARD-TSN entries only name
+/// ordered messages, by SSN.
 pub const ForwardTsn = struct {
     new_cumulative_tsn: u32,
     streams: []const u8,
+    interleaved: bool = false,
+
+    pub const Entry = struct { stream: u16, unordered: bool, mid: u32 };
 
     pub fn parse(chunk: Chunk) ParseError!ForwardTsn {
+        const interleaved = chunk.type == .iforward_tsn;
+        const size: usize = if (interleaved) 8 else 4;
         const v = chunk.value;
-        if (v.len < 4 or (v.len - 4) % 4 != 0) return error.InvalidPacket;
-        return .{ .new_cumulative_tsn = std.mem.readInt(u32, v[0..4], .big), .streams = v[4..] };
+        if (v.len < 4 or (v.len - 4) % size != 0) return error.InvalidPacket;
+        return .{ .new_cumulative_tsn = std.mem.readInt(u32, v[0..4], .big), .streams = v[4..], .interleaved = interleaved };
     }
 
-    pub fn entry(f: *const ForwardTsn, index: usize) struct { stream: u16, ssn: u16 } {
+    pub fn count(f: *const ForwardTsn) usize {
+        return f.streams.len / @as(usize, if (f.interleaved) 8 else 4);
+    }
+
+    pub fn entry(f: *const ForwardTsn, index: usize) Entry {
+        if (f.interleaved) {
+            const b = f.streams[index * 8 ..][0..8];
+            return .{
+                .stream = std.mem.readInt(u16, b[0..2], .big),
+                .unordered = b[3] & 1 != 0,
+                .mid = std.mem.readInt(u32, b[4..8], .big),
+            };
+        }
         const b = f.streams[index * 4 ..][0..4];
-        return .{ .stream = std.mem.readInt(u16, b[0..2], .big), .ssn = std.mem.readInt(u16, b[2..4], .big) };
+        return .{ .stream = std.mem.readInt(u16, b[0..2], .big), .unordered = false, .mid = std.mem.readInt(u16, b[2..4], .big) };
     }
 };
 

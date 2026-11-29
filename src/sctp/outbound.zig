@@ -1,6 +1,11 @@
 //! Outgoing side of an association: per-stream queues, round-robin
-//! scheduling at message granularity, the retransmission queue, congestion
-//! control (RFC 9260 section 7), and partial reliability (RFC 3758).
+//! scheduling, the retransmission queue, congestion control (RFC 9260
+//! section 7), and partial reliability (RFC 3758).
+//!
+//! With DATA, a message's fragments take consecutive TSNs, so streams take
+//! turns a whole message at a time. With I-DATA (RFC 8260), each stream has
+//! at most one message being cut at once and streams take turns per chunk,
+//! so a small message waits behind one chunk of a large one, not all of it.
 
 const std = @import("std");
 const chunk = @import("chunk.zig");
@@ -27,12 +32,14 @@ pub const Timing = struct {
 const Message = struct {
     data: []u8,
     stream: u16,
-    ssn: u16 = 0,
+    /// SSN with DATA, MID with I-DATA; assigned when the first chunk is cut.
+    mid: u32 = 0,
     ppid: u32,
     options: Options,
     expires_at: ?u64,
     /// Bytes already cut into chunks.
     sent: u32 = 0,
+    next_fsn: u32 = 0,
     /// Chunks still in the retransmission queue.
     chunks: u32 = 0,
     abandoned: bool = false,
@@ -46,6 +53,7 @@ const Outstanding = struct {
     tsn: u32,
     message: *Message,
     offset: u32,
+    fsn: u32,
     len: u16,
     flags: chunk.DataFlags,
     sent_at: u64,
@@ -56,8 +64,11 @@ const Outstanding = struct {
 };
 
 pub const Stream = struct {
-    next_ssn: u16 = 0,
+    next_ordered: u32 = 0,
+    next_unordered: u32 = 0,
     queue: std.Deque(*Message) = .empty,
+    /// The message being cut into chunks.
+    current: ?*Message = null,
     /// Bytes accepted but not yet cut into chunks.
     buffered: usize = 0,
     low_threshold: usize = 0,
@@ -93,7 +104,10 @@ pub const Sender = struct {
 
     streams: std.array_hash_map.Auto(u16, Stream) = .empty,
     round_robin: usize = 0,
-    current: ?*Message = null,
+    /// I-DATA was negotiated.
+    interleaving: bool = false,
+    /// Without I-DATA, the one stream whose current message is being cut.
+    busy: ?u16 = null,
     /// Bytes held for sending or retransmission, bounded by `limit`.
     held: usize = 0,
     limit: usize,
@@ -122,8 +136,9 @@ pub const Sender = struct {
     }
 
     pub fn deinit(s: *Sender) void {
-        if (s.current) |m| {
-            s.current = null;
+        for (s.streams.values()) |*st| {
+            const m = st.current orelse continue;
+            st.current = null;
             m.abandoned = true;
             if (m.chunks == 0) s.destroy(m);
         }
@@ -193,55 +208,79 @@ pub const Sender = struct {
 
     pub fn hasQueued(s: *const Sender, id: u16) bool {
         const st = s.streams.getPtr(id) orelse return false;
-        return st.queue.len > 0 or (s.current != null and s.current.?.stream == id);
+        return st.queue.len > 0 or st.current != null;
     }
 
     pub fn idle(s: *const Sender) bool {
-        return s.outstanding.len == 0 and s.current == null and s.allQueuesEmpty();
+        return s.outstanding.len == 0 and !s.hasUnsent();
     }
 
-    fn allQueuesEmpty(s: *const Sender) bool {
-        for (s.streams.values()) |st| if (st.queue.len > 0) return false;
-        return true;
+    // ponytail: scans every stream, fine for the few channels data channels use.
+    fn hasUnsent(s: *const Sender) bool {
+        for (s.streams.values()) |st| if (st.queue.len > 0 or st.current != null) return true;
+        return false;
     }
 
+    /// Restarts the stream's sequence numbers after a reset (RFC 6525; RFC 8260 section 2.3.2).
     pub fn resetStream(s: *Sender, id: u16) void {
-        if (s.streams.getPtr(id)) |st| st.next_ssn = 0;
+        if (s.streams.getPtr(id)) |st| {
+            st.next_ordered = 0;
+            st.next_unordered = 0;
+        }
     }
 
-    fn maxChunkPayload(s: *const Sender) usize {
-        return (s.mtu - chunk.common_header_len - chunk.data_header_len) & ~@as(usize, 3);
+    pub fn maxChunkPayload(s: *const Sender) usize {
+        const header: usize = if (s.interleaving) chunk.idata_header_len else chunk.data_header_len;
+        return (s.mtu - chunk.common_header_len - header) & ~@as(usize, 3);
     }
 
-    /// Picks the next message in round-robin order. A message is never
-    /// interleaved with another once its first chunk has a TSN.
-    fn nextMessage(s: *Sender, now: u64) ?*Message {
-        if (s.current) |m| return m;
+    /// The message to cut the next chunk from, and its stream's index. Without
+    /// I-DATA, a message is finished before another starts; with it, each
+    /// stream has one in progress and the caller moves on a stream per chunk.
+    fn nextMessage(s: *Sender, now: u64) ?struct { *Message, usize } {
+        if (s.busy) |id| {
+            const index = s.streams.getIndex(id).?;
+            return .{ s.streams.values()[index].current.?, index };
+        }
         const count = s.streams.count();
         var tried: usize = 0;
         while (tried < count) : (tried += 1) {
             if (s.round_robin >= count) s.round_robin = 0;
-            const st = &s.streams.values()[s.round_robin];
+            const index = s.round_robin;
+            const st = &s.streams.values()[index];
             s.round_robin += 1;
+            if (st.current) |m| return .{ m, index };
             while (st.queue.front()) |m| {
+                _ = st.queue.popFront();
                 if (m.expires_at) |at| {
                     if (now >= at and s.partial_reliability) {
-                        _ = st.queue.popFront();
                         s.dropUnsent(m);
                         s.destroy(m);
                         continue;
                     }
                 }
-                _ = st.queue.popFront();
-                if (!m.options.unordered) {
-                    m.ssn = st.next_ssn;
-                    st.next_ssn +%= 1;
+                if (m.options.unordered) {
+                    // DATA carries no sequence number for unordered messages.
+                    if (s.interleaving) {
+                        m.mid = st.next_unordered;
+                        st.next_unordered +%= 1;
+                    }
+                } else {
+                    m.mid = st.next_ordered;
+                    st.next_ordered = if (s.interleaving) st.next_ordered +% 1 else @as(u16, @truncate(st.next_ordered)) +% 1;
                 }
-                s.current = m;
-                return m;
+                st.current = m;
+                if (!s.interleaving) s.busy = m.stream;
+                return .{ m, index };
             }
         }
         return null;
+    }
+
+    fn finishCurrent(s: *Sender, m: *Message) void {
+        const st = s.streams.getPtr(m.stream).?;
+        if (st.current == m) st.current = null;
+        if (s.busy == m.stream) s.busy = null;
     }
 
     fn dropUnsent(s: *Sender, m: *Message) void {
@@ -303,10 +342,11 @@ pub const Sender = struct {
         while (true) {
             if (s.flight_size > 0 and s.flight_size >= s.cwnd) break;
             if (s.peer_rwnd == 0 and s.flight_size > 0) break;
-            const m = s.nextMessage(now) orelse break;
+            const m, _ = s.nextMessage(now) orelse break;
 
             const remaining = m.data.len - m.sent;
-            const space = w.remaining() -| (4 + 12);
+            const header: usize = if (s.interleaving) chunk.idata_header_len else chunk.data_header_len;
+            const space = w.remaining() -| header;
             const room = @min(space & ~@as(usize, 3), s.maxChunkPayload());
             if (room == 0) break;
             const len: u16 = @intCast(@min(remaining, room));
@@ -327,6 +367,7 @@ pub const Sender = struct {
                 .tsn = s.next_tsn,
                 .message = m,
                 .offset = m.sent,
+                .fsn = m.next_fsn,
                 .len = len,
                 .flags = flags,
                 .sent_at = now,
@@ -336,8 +377,9 @@ pub const Sender = struct {
             s.outstanding.pushBackAssumeCapacity(o);
             s.next_tsn +%= 1;
             m.sent += len;
+            m.next_fsn +%= 1;
             m.chunks += 1;
-            if (m.fullySent()) s.current = null;
+            if (m.fullySent()) s.finishCurrent(m);
             s.reduceBuffered(m.stream, len);
             s.flight_size += len;
             s.peer_rwnd -|= len;
@@ -349,12 +391,22 @@ pub const Sender = struct {
     }
 
     fn writeChunk(s: *Sender, w: *chunk.Writer, o: *const Outstanding) bool {
-        _ = s;
-        const value = w.chunk(.data, @bitCast(o.flags), 12 + @as(usize, o.len)) orelse return false;
         const m = o.message;
+        if (s.interleaving) {
+            const value = w.chunk(.idata, @bitCast(o.flags), 16 + @as(usize, o.len)) orelse return false;
+            std.mem.writeInt(u32, value[0..4], o.tsn, .big);
+            std.mem.writeInt(u16, value[4..6], m.stream, .big);
+            @memset(value[6..8], 0);
+            std.mem.writeInt(u32, value[8..12], m.mid, .big);
+            // The first fragment carries the PPID where the others carry their FSN.
+            std.mem.writeInt(u32, value[12..16], if (o.flags.begin) m.ppid else o.fsn, .big);
+            @memcpy(value[16..], m.data[o.offset..][0..o.len]);
+            return true;
+        }
+        const value = w.chunk(.data, @bitCast(o.flags), 12 + @as(usize, o.len)) orelse return false;
         std.mem.writeInt(u32, value[0..4], o.tsn, .big);
         std.mem.writeInt(u16, value[4..6], m.stream, .big);
-        std.mem.writeInt(u16, value[6..8], m.ssn, .big);
+        std.mem.writeInt(u16, value[6..8], @truncate(m.mid), .big);
         std.mem.writeInt(u32, value[8..12], m.ppid, .big);
         @memcpy(value[12..], m.data[o.offset..][0..o.len]);
         return true;
@@ -547,7 +599,7 @@ pub const Sender = struct {
             // The rest never gets a TSN; the receiver discards the partial message.
             s.dropUnsent(m);
             m.sent = @intCast(m.data.len);
-            if (s.current == m) s.current = null;
+            s.finishCurrent(m);
         }
         s.updateAdvancedAck();
     }
@@ -590,7 +642,9 @@ pub const Sender = struct {
         if (s.advanced_ack != s.cumulative_ack) s.forward_tsn_needed = true;
     }
 
-    /// Writes FORWARD-TSN with the highest abandoned SSN of each ordered stream.
+    /// Writes FORWARD-TSN with the highest abandoned SSN of each ordered
+    /// stream, or I-FORWARD-TSN with the highest abandoned MID of each stream
+    /// and direction.
     pub fn writeForwardTsn(s: *Sender, w: *chunk.Writer) bool {
         if (!s.forward_tsn_needed) return true;
         if (s.advanced_ack == s.cumulative_ack) {
@@ -598,18 +652,20 @@ pub const Sender = struct {
             return true;
         }
 
-        var entries: [64]struct { stream: u16, ssn: u16 } = undefined;
+        var entries: [64]chunk.ForwardTsn.Entry = undefined;
         var count: usize = 0;
         var new_cumulative = s.advanced_ack;
         var i: usize = 0;
         while (i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
             if (!atOrBefore(o.tsn, s.advanced_ack)) break;
-            if (o.flags.unordered) continue;
+            const unordered = o.flags.unordered;
+            if (unordered and !s.interleaving) continue;
             const m = o.message;
             for (entries[0..count]) |*e| {
-                if (e.stream == m.stream) {
-                    if (before(e.ssn, m.ssn)) e.ssn = m.ssn;
+                if (e.stream == m.stream and e.unordered == unordered) {
+                    if (s.interleaving and before(e.mid, m.mid)) e.mid = m.mid;
+                    if (!s.interleaving and before(@as(u16, @truncate(e.mid)), @as(u16, @truncate(m.mid)))) e.mid = m.mid;
                     break;
                 }
             } else {
@@ -617,16 +673,23 @@ pub const Sender = struct {
                     new_cumulative = o.tsn -% 1;
                     break;
                 }
-                entries[count] = .{ .stream = m.stream, .ssn = m.ssn };
+                entries[count] = .{ .stream = m.stream, .unordered = unordered, .mid = m.mid };
                 count += 1;
             }
         }
 
-        const value = w.chunk(.forward_tsn, 0, 4 + count * 4) orelse return false;
+        const size: usize = if (s.interleaving) 8 else 4;
+        const value = w.chunk(if (s.interleaving) .iforward_tsn else .forward_tsn, 0, 4 + count * size) orelse return false;
         std.mem.writeInt(u32, value[0..4], new_cumulative, .big);
         for (entries[0..count], 0..) |e, j| {
-            std.mem.writeInt(u16, value[4 + j * 4 ..][0..2], e.stream, .big);
-            std.mem.writeInt(u16, value[6 + j * 4 ..][0..2], e.ssn, .big);
+            const at = value[4 + j * size ..];
+            std.mem.writeInt(u16, at[0..2], e.stream, .big);
+            if (s.interleaving) {
+                std.mem.writeInt(u16, at[2..4], @intFromBool(e.unordered), .big);
+                std.mem.writeInt(u32, at[4..8], e.mid, .big);
+            } else {
+                std.mem.writeInt(u16, at[2..4], @truncate(e.mid), .big);
+            }
         }
         // A shortened one is continued after its SACK, through updateAdvancedAck.
         s.forward_tsn_needed = false;
@@ -641,6 +704,6 @@ pub const Sender = struct {
         if (s.forward_tsn_needed or s.fast_retransmit_pending) return true;
         const window_open = s.flight_size == 0 or (s.flight_size < s.cwnd and s.peer_rwnd > 0);
         if (!window_open) return false;
-        return s.hasRetransmissions() or s.current != null or !s.allQueuesEmpty();
+        return s.hasRetransmissions() or s.hasUnsent();
     }
 };

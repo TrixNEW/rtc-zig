@@ -563,3 +563,215 @@ test "zero checksums are sent only to a peer that announced them" {
         try testing.expectEqual(@as(usize, 1), sim.b.received.items.len);
     }
 }
+
+const interleaved: Association.Config = .{ .interleaving = true };
+
+test "I-DATA is used only when both sides offer it" {
+    for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, true } }) |offers| {
+        var sim: Sim = undefined;
+        sim.init(20, .{}, .{});
+        defer sim.deinit();
+        sim.a.association.config.interleaving = offers[0];
+        sim.b.association.config.interleaving = offers[1];
+        try sim.connect();
+        const both = offers[0] and offers[1];
+        try testing.expectEqual(both, sim.a.association.interleaving);
+        try testing.expectEqual(both, sim.b.association.interleaving);
+        try transfer(&sim, 40, .{});
+        try expectIntact(sim.b.received.items, true, 40, true);
+    }
+}
+
+test "I-DATA delivers every reliability mode over a hostile link" {
+    for (200..230) |seed| {
+        var sim: Sim = undefined;
+        sim.init(seed, .{ .loss = 20, .duplicate = 10, .delay_ms = 15, .jitter_ms = 40 }, interleaved);
+        defer sim.deinit();
+        try sim.connect();
+        try testing.expect(sim.a.association.interleaving);
+        const options: Association.SendOptions = switch (seed % 5) {
+            0 => .{},
+            1 => .{ .unordered = true },
+            2 => .{ .unordered = true, .max_retransmits = 0 },
+            3 => .{ .max_retransmits = 2 },
+            else => .{ .lifetime_ms = 100 },
+        };
+        try transfer(&sim, 60, options);
+        const reliable = options.max_retransmits == null and options.lifetime_ms == null;
+        expectIntact(sim.b.received.items, !options.unordered, 60, reliable) catch |err| {
+            std.debug.print("seed {d} failed\n", .{seed});
+            return err;
+        };
+        try testing.expectEqual(@as(usize, 0), sim.a.association.sender.?.held);
+        try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.held);
+        try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.partials.count());
+    }
+}
+
+/// Bytes of a large message on stream 1 still waiting to be cut into chunks
+/// when a small message queued after it on stream 3 is delivered.
+fn unsentWhenSmallArrives(config: Association.Config) !usize {
+    var sim: Sim = undefined;
+    sim.init(21, .{ .delay_ms = 5 }, config);
+    defer sim.deinit();
+    try sim.connect();
+    const large = try testing.allocator.alloc(u8, 200 * 1024);
+    defer testing.allocator.free(large);
+    @memset(large, 'L');
+    try sim.a.association.send(1, 53, large, .{});
+    _ = try sim.step();
+    try sim.a.association.send(3, 53, "small", .{});
+    const deadline = sim.now + 10_000 * ms;
+    outer: while (sim.now < deadline) {
+        for (sim.b.received.items) |r| if (r.stream == 3) break :outer;
+        _ = try sim.step();
+    } else return error.TestTimeout;
+    const pending = sim.a.association.sender.?.streams.getPtr(1).?.current orelse return 0;
+    return pending.data.len - pending.sent;
+}
+
+test "with I-DATA a small message overtakes a large one on another stream" {
+    // With DATA it waits until every fragment of the large one has a TSN.
+    try testing.expectEqual(@as(usize, 0), try unsentWhenSmallArrives(.{}));
+    try testing.expect(try unsentWhenSmallArrives(interleaved) > 150 * 1024);
+}
+
+test "I-DATA keeps each stream in order while streams interleave" {
+    var sim: Sim = undefined;
+    sim.init(22, .{ .loss = 10, .duplicate = 5, .delay_ms = 10, .jitter_ms = 20 }, interleaved);
+    defer sim.deinit();
+    try sim.connect();
+    var buffer: [65536]u8 = undefined;
+    var sent: [2]u32 = .{ 0, 0 };
+    const count = 80;
+    const deadline = sim.now + 600_000 * ms;
+    while (sim.now < deadline and (sent[0] < count or sent[1] < count or !sim.a.association.sender.?.idle())) {
+        for ([_]u16{ 1, 3 }, 0..) |stream, side| {
+            while (sent[side] < count) {
+                // Stream 1 carries large messages, stream 3 small ones.
+                const size: usize = if (side == 0) 20_000 + sent[side] * 7 else 50 + sent[side];
+                sim.a.association.send(stream, 53, payload(&buffer, sent[side], size), .{}) catch break;
+                sent[side] += 1;
+            }
+        }
+        if (!try sim.step()) break;
+    }
+    for (0..50) |_| if (!try sim.step()) break;
+    var next: [2]u32 = .{ 0, 0 };
+    for (sim.b.received.items) |r| {
+        const side: usize = if (r.stream == 1) 0 else 1;
+        const size: usize = if (side == 0) 20_000 + next[side] * 7 else 50 + next[side];
+        try testing.expectEqualSlices(u8, payload(&buffer, next[side], size), r.data);
+        next[side] += 1;
+    }
+    try testing.expectEqual([2]u32{ count, count }, next);
+}
+
+test "I-DATA message identifiers wrap around" {
+    var sim: Sim = undefined;
+    sim.init(23, .{ .loss = 5, .jitter_ms = 10 }, interleaved);
+    defer sim.deinit();
+    try sim.connect();
+    try sim.a.association.send(1, 53, "first", .{});
+    try sim.runUntil(10_000, struct {
+        fn f(s: *Sim) bool {
+            return s.b.received.items.len == 1;
+        }
+    }.f);
+    testing.allocator.free(sim.b.received.pop().?.data);
+    sim.a.association.sender.?.streams.getPtr(1).?.next_ordered = 0xFFFF_FFF0;
+    sim.b.association.receiver.?.streams.getPtr(1).?.next_mid = 0xFFFF_FFF0;
+    try transfer(&sim, 100, .{});
+    try expectIntact(sim.b.received.items, true, 100, true);
+    try testing.expect(sim.a.association.sender.?.streams.getPtr(1).?.next_ordered < 0x100);
+}
+
+test "I-DATA stream reset restarts message identifiers" {
+    var sim: Sim = undefined;
+    sim.init(24, .{ .loss = 10, .jitter_ms = 10 }, interleaved);
+    defer sim.deinit();
+    try sim.connect();
+    var buffer: [65536]u8 = undefined;
+    try sim.a.association.send(1, 53, payload(&buffer, 0, 30_000), .{});
+    try sim.a.association.send(1, 53, payload(&buffer, 1, 10), .{ .unordered = true });
+    try sim.a.association.resetStream(1);
+    try sim.runUntil(60_000, struct {
+        fn f(s: *Sim) bool {
+            return s.a.outgoing_resets == 1 and s.b.incoming_resets == 1;
+        }
+    }.f);
+    try testing.expectEqual(@as(usize, 2), sim.b.received.items.len);
+    try sim.a.association.send(1, 53, "after", .{});
+    try sim.runUntil(60_000, struct {
+        fn f(s: *Sim) bool {
+            return s.b.received.items.len == 3;
+        }
+    }.f);
+    try testing.expectEqualStrings("after", sim.b.received.items[2].data);
+}
+
+/// An I-DATA fragment of MID 0 on stream 1 whose TSN is `fsn` past the next expected one.
+fn injectIData(comptime fsn: u32, comptime flags: u8, comptime text: []const u8) *const fn (*chunk.Writer, *Association) void {
+    return struct {
+        fn f(w: *chunk.Writer, a: *Association) void {
+            const v = w.chunk(.idata, flags, 16 + text.len).?;
+            std.mem.writeInt(u32, v[0..4], a.receiver.?.cumulative_tsn +% 1 +% fsn, .big);
+            std.mem.writeInt(u16, v[4..6], 1, .big);
+            @memset(v[6..8], 0);
+            std.mem.writeInt(u32, v[8..12], 0, .big);
+            std.mem.writeInt(u32, v[12..16], if (flags & 2 != 0) 53 else fsn, .big);
+            @memcpy(v[16..], text);
+        }
+    }.f;
+}
+
+test "I-DATA rejects the chunk type it replaces and inconsistent fragments" {
+    {
+        var sim: Sim = undefined;
+        sim.init(25, .{}, interleaved);
+        defer sim.deinit();
+        try sim.connect();
+        try inject(&sim.b, injectData(1, 0, "plain DATA"));
+        try sim.b.drain();
+        try testing.expectEqual(Association.CloseReason.protocol_error, sim.b.closed.?);
+    }
+    {
+        var sim: Sim = undefined;
+        sim.init(26, .{}, .{});
+        defer sim.deinit();
+        try sim.connect();
+        try inject(&sim.b, injectIData(0, 3, "unexpected"));
+        try sim.b.drain();
+        try testing.expectEqual(Association.CloseReason.protocol_error, sim.b.closed.?);
+    }
+    {
+        var sim: Sim = undefined;
+        sim.init(27, .{}, interleaved);
+        defer sim.deinit();
+        try sim.connect();
+        try inject(&sim.b, injectIData(0, 2, "begin"));
+        try inject(&sim.b, injectIData(3, 1, "end at 3"));
+        try sim.b.drain();
+        try testing.expect(sim.b.closed == null);
+        // A second end for the same message.
+        try inject(&sim.b, injectIData(1, 1, "end at 1"));
+        try sim.b.drain();
+        try testing.expectEqual(Association.CloseReason.protocol_error, sim.b.closed.?);
+    }
+}
+
+test "I-DATA fragments arriving out of order reassemble" {
+    var sim: Sim = undefined;
+    sim.init(28, .{}, interleaved);
+    defer sim.deinit();
+    try sim.connect();
+    try inject(&sim.b, injectIData(2, 1, "c"));
+    try inject(&sim.b, injectIData(1, 0, "b"));
+    try sim.b.drain();
+    try testing.expectEqual(@as(usize, 0), sim.b.received.items.len);
+    try inject(&sim.b, injectIData(0, 2, "a"));
+    try sim.b.drain();
+    try testing.expectEqual(@as(usize, 1), sim.b.received.items.len);
+    try testing.expectEqualStrings("abc", sim.b.received.items[0].data);
+    try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.held);
+}

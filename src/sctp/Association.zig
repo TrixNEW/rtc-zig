@@ -37,6 +37,10 @@ pub const Config = struct {
     /// Announce that packets may skip the CRC32c (RFC 9653), which DTLS
     /// makes redundant. Peers that do not know it ignore it.
     zero_checksum: bool = true,
+    /// Offer user message interleaving (RFC 8260): fragments of messages on
+    /// different streams share the wire, so a small message is not stuck
+    /// behind a large one on another channel. Used only if the peer offers it too.
+    interleaving: bool = false,
 };
 
 pub const State = enum {
@@ -79,6 +83,8 @@ const Cookie = extern struct {
     forward_tsn: u8,
     reconfig: u8,
     zero_checksum: u8,
+    interleaving: u8,
+    iforward_tsn: u8,
     mac: [16]u8,
 
     const magic_value = 0x52544353;
@@ -113,6 +119,8 @@ forward_tsn: bool = false,
 reconfig: bool = false,
 /// The peer accepts zero checksums.
 zero_checksum: bool = false,
+/// Both sides support I-DATA (RFC 8260), so messages interleave across streams.
+interleaving: bool = false,
 
 sender: ?outbound.Sender = null,
 receiver: ?inbound.Receiver = null,
@@ -301,7 +309,7 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
     var had_data = false;
     while (it.next() catch return) |c| {
         switch (c.type) {
-            .data => if (try a.handleData(c)) {
+            .data, .idata => if (try a.handleData(c)) {
                 had_data = true;
             },
             .init => return,
@@ -309,7 +317,7 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
             .cookie_echo => if (!try a.handleCookieEcho(head, c)) return,
             .cookie_ack => a.handleCookieAck(),
             .sack => a.handleSack(c),
-            .forward_tsn => try a.handleForwardTsn(c),
+            .forward_tsn, .iforward_tsn => try a.handleForwardTsn(c),
             .heartbeat => try a.handleHeartbeat(c),
             .heartbeat_ack => a.handleHeartbeatAck(c),
             .reconfig => try a.handleReconfig(c),
@@ -351,7 +359,13 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
 /// Returns whether the chunk was processed, which decides when to SACK.
 fn handleData(a: *Association, c: chunk.Chunk) Allocator.Error!bool {
     if (!a.isEstablished() and a.state != .shutdown_sent) return false;
-    const data = chunk.Data.parse(c) catch {
+    // Only the negotiated one of DATA and I-DATA may be used (RFC 8260 section 2.2.3).
+    if ((c.type == .idata) != a.interleaving) {
+        a.protocolError();
+        return false;
+    }
+    const parsed = if (a.interleaving) chunk.Data.parseInterleaved(c) else chunk.Data.parse(c);
+    const data = parsed catch {
         a.protocolError();
         return false;
     };
@@ -362,6 +376,10 @@ fn handleData(a: *Association, c: chunk.Chunk) Allocator.Error!bool {
         return true;
     }
     const outcome = try receiver.receive(data);
+    if (outcome == .invalid) {
+        a.protocolError();
+        return false;
+    }
     if (outcome == .duplicate or data.flags.immediate) a.sack_needed = true;
     if (outcome == .accepted) a.queueDeliveries();
     return true;
@@ -412,6 +430,8 @@ fn sendInitAck(a: *Association, peer: chunk.Init, tag: u32, tsn: u32, local_tie:
         .forward_tsn = @intFromBool(peer.forward_tsn),
         .reconfig = @intFromBool(peer.reconfig),
         .zero_checksum = @intFromBool(peer.zero_checksum),
+        .interleaving = @intFromBool(peer.interleaving),
+        .iforward_tsn = @intFromBool(peer.iforward_tsn),
         .mac = undefined,
     };
     cookie.mac = a.cookieMac(&cookie);
@@ -429,7 +449,8 @@ fn cookieMac(a: *const Association, cookie: *const Cookie) [16]u8 {
 }
 
 fn writeInit(w: *chunk.Writer, kind: chunk.Type, config: Config, tag: u32, tsn: u32, cookie: ?[]const u8) Allocator.Error!void {
-    const extensions = [_]u8{ @backingInt(chunk.Type.forward_tsn), @backingInt(chunk.Type.reconfig) };
+    const all = [_]u8{ @backingInt(chunk.Type.forward_tsn), @backingInt(chunk.Type.reconfig), @backingInt(chunk.Type.idata), @backingInt(chunk.Type.iforward_tsn) };
+    const extensions = if (config.interleaving) all[0..] else all[0..2];
     const params_len = chunk.parameterLength(extensions.len) + chunk.parameterLength(0) +
         (if (config.zero_checksum) chunk.parameterLength(4) else 0) +
         if (cookie) |k| chunk.parameterLength(k.len) else 0;
@@ -440,7 +461,7 @@ fn writeInit(w: *chunk.Writer, kind: chunk.Type, config: Config, tag: u32, tsn: 
     std.mem.writeInt(u16, value[10..12], config.max_streams, .big);
     std.mem.writeInt(u32, value[12..16], tsn, .big);
     var at: usize = 16;
-    at += chunk.writeParameter(value[at..], .supported_extensions, &extensions);
+    at += chunk.writeParameter(value[at..], .supported_extensions, extensions);
     at += chunk.writeParameter(value[at..], .forward_tsn_supported, &.{});
     if (config.zero_checksum) {
         var method: [4]u8 = undefined;
@@ -470,8 +491,13 @@ fn handleInitAck(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocator.
     a.control_rto = @as(u64, a.config.timing.rto_initial_ms) * ms;
     a.control_at = a.now;
     a.controlTimeout();
-    try a.establishParameters(peer.initial_tsn, peer.a_rwnd, peer.outbound_streams, peer.inbound_streams, peer.forward_tsn, peer.reconfig);
-    a.zero_checksum = peer.zero_checksum;
+    try a.establishParameters(peer.initial_tsn, peer.a_rwnd, peer.outbound_streams, peer.inbound_streams, .{
+        .forward_tsn = peer.forward_tsn,
+        .reconfig = peer.reconfig,
+        .interleaving = peer.interleaving,
+        .iforward_tsn = peer.iforward_tsn,
+        .zero_checksum = peer.zero_checksum,
+    });
 }
 
 /// Returns false when the rest of the packet must be dropped.
@@ -502,24 +528,41 @@ fn handleCookieEcho(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocat
         a.local_initial_tsn = cookie.local_tsn;
     }
 
-    try a.establishParameters(cookie.peer_tsn, cookie.peer_rwnd, cookie.peer_outbound, cookie.peer_inbound, cookie.forward_tsn != 0, cookie.reconfig != 0);
-    a.zero_checksum = cookie.zero_checksum != 0;
+    try a.establishParameters(cookie.peer_tsn, cookie.peer_rwnd, cookie.peer_outbound, cookie.peer_inbound, .{
+        .forward_tsn = cookie.forward_tsn != 0,
+        .reconfig = cookie.reconfig != 0,
+        .interleaving = cookie.interleaving != 0,
+        .iforward_tsn = cookie.iforward_tsn != 0,
+        .zero_checksum = cookie.zero_checksum != 0,
+    });
     a.cookie_ack_due = true;
     a.establish();
     return true;
 }
 
-fn establishParameters(a: *Association, peer_tsn: u32, peer_rwnd: u32, peer_outbound: u16, peer_inbound: u16, forward_tsn: bool, reconfig: bool) Allocator.Error!void {
+const Extensions = struct {
+    forward_tsn: bool,
+    reconfig: bool,
+    interleaving: bool,
+    iforward_tsn: bool,
+    zero_checksum: bool,
+};
+
+fn establishParameters(a: *Association, peer_tsn: u32, peer_rwnd: u32, peer_outbound: u16, peer_inbound: u16, peer: Extensions) Allocator.Error!void {
     if (a.sender != null) return;
     a.outbound_streams = @min(a.config.max_streams, peer_inbound);
     a.inbound_streams = @min(a.config.max_streams, peer_outbound);
-    a.forward_tsn = forward_tsn;
-    a.reconfig = reconfig;
+    a.interleaving = a.config.interleaving and peer.interleaving;
+    // With I-DATA, partial reliability needs I-FORWARD-TSN from both sides (RFC 8260 section 2.3.1).
+    a.forward_tsn = if (a.interleaving) peer.iforward_tsn else peer.forward_tsn;
+    a.reconfig = peer.reconfig;
+    a.zero_checksum = peer.zero_checksum;
     a.next_request_seq = a.local_initial_tsn;
     a.peer_request_seq = peer_tsn;
     a.sender = .init(a.allocator, a.local_initial_tsn, a.mtu, peer_rwnd, a.config.send_buffer, a.config.initial_cwnd_mtus, a.config.timing);
-    a.sender.?.partial_reliability = forward_tsn;
-    a.receiver = .init(a.allocator, peer_tsn, a.config.receive_buffer);
+    a.sender.?.partial_reliability = a.forward_tsn;
+    a.sender.?.interleaving = a.interleaving;
+    a.receiver = .init(a.allocator, peer_tsn, a.config.receive_buffer, a.interleaving);
 }
 
 fn establish(a: *Association) void {
@@ -562,6 +605,8 @@ fn afterAck(a: *Association) void {
 
 fn handleForwardTsn(a: *Association, c: chunk.Chunk) Allocator.Error!void {
     if (!a.isEstablished() or !a.forward_tsn) return;
+    // FORWARD-TSN goes with DATA and I-FORWARD-TSN with I-DATA (RFC 8260 section 2.3.1).
+    if ((c.type == .iforward_tsn) != a.interleaving) return a.protocolError();
     const f = chunk.ForwardTsn.parse(c) catch return a.protocolError();
     try a.receiver.?.forward(&f);
     a.queueDeliveries();

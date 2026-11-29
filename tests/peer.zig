@@ -266,8 +266,12 @@ test "peers connect, open channels in band, and exchange messages" {
 }
 
 test "connects and delivers reliably through loss" {
+    for ([_]bool{ false, true }) |interleaving| try deliversThroughLoss(interleaving);
+}
+
+fn deliversThroughLoss(interleaving: bool) !void {
     var n: Network = undefined;
-    try n.init(2, .{ .certificate = undefined, .seed = undefined });
+    try n.init(2, .{ .certificate = undefined, .seed = undefined, .sctp = .{ .interleaving = interleaving } });
     defer n.deinit();
     n.loss = 20;
 
@@ -297,6 +301,7 @@ test "connects and delivers reliably through loss" {
         try testing.expectEqual(expected, std.mem.readInt(u32, m.data[0..4], .little));
         expected += 1;
     }
+    try testing.expectEqual(interleaving, n.a.peer.stats().interleaving);
 }
 
 test "closing a channel closes it on both sides" {

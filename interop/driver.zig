@@ -1,6 +1,7 @@
 //! Interop check against an external WebRTC peer that echoes data channel
-//! messages (see `interop/pion`). Runs once with rtc-zig offering and once
-//! with it answering, over loopback, and exits non-zero on any failure.
+//! messages (see `interop/pion`). Runs with rtc-zig offering and answering,
+//! each with and without offering SCTP message interleaving, over loopback,
+//! and exits non-zero on any failure.
 //!
 //! Usage: driver <peer executable> [peer arguments...]
 
@@ -22,13 +23,15 @@ pub fn main(init: std.process.Init) !void {
     defer certificate.deinit();
 
     var failed = false;
-    for ([_]Role{ .offer, .answer }) |role| {
-        run(init.gpa, init.io, &certificate, args[1..], role) catch |err| {
-            std.debug.print("FAIL rtc-zig as {t}: {t}\n", .{ role, err });
-            failed = true;
-            continue;
-        };
-        std.debug.print("PASS rtc-zig as {t}\n", .{role});
+    for ([_]bool{ false, true }) |interleaving| {
+        for ([_]Role{ .offer, .answer }) |role| {
+            const negotiated = run(init.gpa, init.io, &certificate, args[1..], role, interleaving) catch |err| {
+                std.debug.print("FAIL rtc-zig as {t}, interleaving offered {}: {t}\n", .{ role, interleaving, err });
+                failed = true;
+                continue;
+            };
+            std.debug.print("PASS rtc-zig as {t}, interleaving offered {}, negotiated {}\n", .{ role, interleaving, negotiated });
+        }
     }
     if (failed) std.process.exit(1);
 }
@@ -40,7 +43,8 @@ const Echo = struct {
     received: usize = 0,
 };
 
-fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv: []const [:0]const u8, role: Role) !void {
+/// Returns whether message interleaving was negotiated.
+fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv: []const [:0]const u8, role: Role, interleaving: bool) !bool {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     for (peer_argv) |a| try argv.append(gpa, a);
@@ -58,7 +62,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     var runtime: rtc.Runtime = undefined;
     try runtime.init(gpa, io, .{ .bind = .{ .ip4 = .loopback(0) } });
     defer runtime.deinit();
-    const handle = try runtime.createPeer(.{ .certificate = certificate, .seed = undefined }, .{});
+    const handle = try runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .sctp = .{ .interleaving = interleaving } }, .{});
     const peer = runtime.peer(handle).?;
 
     var description: [16 * 1024]u8 = undefined;
@@ -88,6 +92,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     for (&pattern, 0..) |*b, i| b.* = @intCast(' ' + (i *% 31) % 95);
     const sizes = [_]usize{ 0, 1, 7, 100, 1000, 1200, 4096, 16_000, 65_535, 65_536 };
     var closing = false;
+    var negotiated = false;
 
     const deadline = runtime.now() + 20 * std.time.ns_per_s;
     while (runtime.now() < deadline) {
@@ -129,10 +134,13 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
                 std.debug.print("  reliable {d}/{d} echoed, unreliable {d}/{d}\n", .{
                     reliable_echo.received, reliable_echo.sent, unreliable_echo.received, unreliable_echo.sent,
                 });
-                return;
+                return negotiated;
             },
             .ice_state => |state| std.debug.print("  ice {t}\n", .{state}),
-            .connected => std.debug.print("  connected\n", .{}),
+            .connected => {
+                negotiated = peer.stats().interleaving;
+                std.debug.print("  connected\n", .{});
+            },
             .candidate, .gathering_complete, .buffered_amount_low => {},
         };
 

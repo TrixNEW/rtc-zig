@@ -151,6 +151,8 @@ pub const Stats = struct {
     bytes_in_flight: usize,
     /// Bytes accepted by `send` that the remote has not acknowledged.
     bytes_unacknowledged: usize,
+    /// SCTP message interleaving (RFC 8260) was negotiated.
+    interleaving: bool,
 };
 
 const Early = struct {
@@ -1077,5 +1079,6 @@ pub fn stats(p: *const Peer) Stats {
         .cipher_suite = if (p.has_session and p.session.state == .connected) p.session.cipherSuite() else "",
         .bytes_in_flight = if (sender) |s| s.flight_size else 0,
         .bytes_unacknowledged = if (sender) |s| s.held else 0,
+        .interleaving = p.has_association and p.association.interleaving,
     };
 }

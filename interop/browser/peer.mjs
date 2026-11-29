@@ -3,17 +3,20 @@
 // over stdin and stdout, every data channel message echoed back, exit when
 // stdin closes.
 //
-//     node interop/browser/peer.mjs -role=offer|answer
+//     node interop/browser/peer.mjs [-interleaving] -role=offer|answer
+//
+// `-interleaving` turns on dcsctp's message interleaving, which Chromium
+// keeps behind a field trial.
 
 import { chromium } from 'playwright';
 import readline from 'node:readline';
 
 const role = process.argv.includes('-role=offer') ? 'offer' : 'answer';
-const browser = await chromium.launch({
-    // Loopback candidates and real host addresses instead of mDNS names, so the
-    // test can run against a peer bound to 127.0.0.1.
-    args: ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns'],
-});
+const args = ['--allow-loopback-in-peer-connection', '--disable-features=WebRtcHideLocalIpsWithMdns'];
+if (process.argv.includes('-interleaving')) args.push('--force-fieldtrials=WebRTC-DataChannelMessageInterleaving/Enabled/');
+// Loopback candidates and real host addresses instead of mDNS names, so the
+// test can run against a peer bound to 127.0.0.1.
+const browser = await chromium.launch({ args });
 const page = await browser.newPage();
 page.on('console', (m) => console.error('chromium:', m.text()));
 

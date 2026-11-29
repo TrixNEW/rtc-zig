@@ -390,19 +390,27 @@ fn sdpOne(_: void, smith: *testing.Smith) !void {
 }
 
 test "coverage: SCTP packets into an established association" {
-    try testing.fuzz({}, sctpOne, .{ .corpus = &.{ &.{ 0, 3, 0, 17, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 53, 'x' }, &.{ 3, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 0, 0 } } });
+    try testing.fuzz(false, sctpOne, .{ .corpus = &.{ &.{ 0, 3, 0, 17, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 53, 'x' }, &.{ 3, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 1, 0, 0 } } });
+}
+
+test "coverage: SCTP packets into an association using I-DATA" {
+    try testing.fuzz(true, sctpOne, .{ .corpus = &.{
+        &.{ 64, 2, 0, 21, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 53, 'x' },
+        &.{ 64, 0, 0, 21, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 'y' },
+        &.{ 194, 0, 0, 16, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 0 },
+    } });
 }
 
 /// Each input is a series of chunk areas; every one is sent as a packet from
 /// the peer, with valid ports and tag and a zero checksum, which the
 /// association accepts over DTLS.
-fn sctpOne(_: void, smith: *testing.Smith) !void {
+fn sctpOne(interleaving: bool, smith: *testing.Smith) !void {
     var prng = std.Random.DefaultPrng.init(1);
     var a: rtc.SctpAssociation = undefined;
     var b: rtc.SctpAssociation = undefined;
-    a.init(testing.allocator, prng.random(), .{}, 1160);
+    a.init(testing.allocator, prng.random(), .{ .interleaving = interleaving }, 1160);
     defer a.deinit();
-    b.init(testing.allocator, prng.random(), .{}, 1160);
+    b.init(testing.allocator, prng.random(), .{ .interleaving = interleaving }, 1160);
     defer b.deinit();
     a.connect(0);
     b.connect(0);
