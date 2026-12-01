@@ -57,11 +57,13 @@ export fn mbedtls_gcm_setkey(ctx: *c.mbedtls_gcm_context, cipher: c.mbedtls_ciph
 fn crypt(comptime Context: type, key: Context, encrypt: bool, iv: *const [iv_length]u8, ad: []const u8, input: []const u8, output: []u8, tag: *[16]u8) void {
     var h: [16]u8 = undefined;
     key.encrypt(&h, &@splat(0));
+    defer std.crypto.secureZero(u8, &h);
     var j: [16]u8 = undefined;
     j[0..iv_length].* = iv.*;
     std.mem.writeInt(u32, j[iv_length..][0..4], 1, .big);
     var mask: [16]u8 = undefined;
     key.encrypt(&mask, &j);
+    defer std.crypto.secureZero(u8, &mask);
 
     const blocks = std.math.divCeil(usize, ad.len, 16) catch unreachable;
     const message_blocks = std.math.divCeil(usize, input.len, 16) catch unreachable;

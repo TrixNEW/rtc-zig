@@ -5,7 +5,7 @@
 
 const std = @import("std");
 
-/// Keeps the payload at malloc's alignment.
+/// Keeps the payload at malloc's alignment where that is 16 or less.
 const header = 16;
 
 var live: std.atomic.Value(usize) = .init(0);
@@ -13,17 +13,17 @@ var live: std.atomic.Value(usize) = .init(0);
 export fn rtc_mbedtls_calloc(count: usize, size: usize) ?*anyopaque {
     const bytes = std.math.mul(usize, count, size) catch return null;
     const total = std.math.add(usize, bytes, header) catch return null;
-    const raw: [*]align(header) u8 = @ptrCast(@alignCast(std.c.malloc(total) orelse return null));
+    const raw: [*]u8 = @ptrCast(std.c.malloc(total) orelse return null);
     @memset(raw[header..total], 0);
-    @as(*usize, @ptrCast(raw)).* = bytes;
+    std.mem.writeInt(usize, raw[0..@sizeOf(usize)], bytes, .native);
     _ = live.fetchAdd(bytes, .monotonic);
     return raw + header;
 }
 
 export fn rtc_mbedtls_free(pointer: ?*anyopaque) void {
     const payload: [*]u8 = @ptrCast(pointer orelse return);
-    const raw: [*]align(header) u8 = @alignCast(payload - header);
-    _ = live.fetchSub(@as(*usize, @ptrCast(raw)).*, .monotonic);
+    const raw = payload - header;
+    _ = live.fetchSub(std.mem.readInt(usize, raw[0..@sizeOf(usize)], .native), .monotonic);
     std.c.free(raw);
 }
 

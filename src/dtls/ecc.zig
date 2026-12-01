@@ -84,29 +84,36 @@ fn Weierstrass(comptime Curve: type) type {
 
         fn computeShared(grp: *c.mbedtls_ecp_group, z: *c.mbedtls_mpi, q: *const c.mbedtls_ecp_point, d: *const c.mbedtls_mpi) c_int {
             const peer = readPoint(grp, q) orelse return bad_input;
-            const secret = readScalar(d) orelse return bad_input;
+            var secret = readScalar(d) orelse return bad_input;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
             var secret_bytes = secret.toBytes(.big);
             defer std.crypto.secureZero(u8, &secret_bytes);
-            const shared = peer.mul(secret_bytes, .big) catch return bad_input;
+            var shared = peer.mul(secret_bytes, .big) catch return bad_input;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&shared));
             var x = shared.affineCoordinates().x.toBytes(.big);
             defer std.crypto.secureZero(u8, &x);
             return c.mbedtls_mpi_read_binary(z, &x, len);
         }
 
         fn sign(r: *c.mbedtls_mpi, s: *c.mbedtls_mpi, d: *const c.mbedtls_mpi, hash: []const u8, f_rng: Rng, p_rng: ?*anyopaque) c_int {
-            const secret = readScalar(d) orelse return bad_input;
+            var secret = readScalar(d) orelse return bad_input;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
             const e = reduce(hash);
             for (0..max_attempts) |_| {
-                const k = randomScalar(f_rng, p_rng) catch |err| return switch (err) {
+                // A leaked nonce reveals the key, so no copy of it outlives the attempt.
+                var k = randomScalar(f_rng, p_rng) catch |err| return switch (err) {
                     error.RandomFailed => random_failed,
                     error.Unlucky => bad_input,
                 };
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&k));
                 var k_bytes = k.toBytes(.big);
                 defer std.crypto.secureZero(u8, &k_bytes);
                 const point = Curve.basePoint.mul(k_bytes, .big) catch continue;
                 const r_scalar = reduce(&point.affineCoordinates().x.toBytes(.big));
                 if (r_scalar.isZero()) continue;
-                const s_scalar = k.invert().mul(e.add(r_scalar.mul(secret)));
+                var k_inverse = k.invert();
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&k_inverse));
+                const s_scalar = k_inverse.mul(e.add(r_scalar.mul(secret)));
                 if (s_scalar.isZero()) continue;
                 const ret = writeScalar(r, r_scalar);
                 if (ret != 0) return ret;
