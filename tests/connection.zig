@@ -320,3 +320,78 @@ test "close delivers everything queued before it" {
     }
     try testing.expectEqual(@as(u64, 0), w.ca.stats().abandoned);
 }
+
+/// Reads `c` until `closed`, counting messages of `size` before it.
+fn drainUntilClosed(c: *rtc.Connection, size: usize, seconds: i64) !struct { messages: usize, reason: rtc.Peer.CloseReason } {
+    const deadline = std.Io.Timestamp.now(c.io, .awake).addDuration(.fromSeconds(seconds));
+    var messages: usize = 0;
+    while (true) {
+        const token = c.prepare();
+        while (c.receive()) |event| switch (event) {
+            .message => |m| messages += @intFromBool(m.data.len == size),
+            .closed => |reason| return .{ .messages = messages, .reason = reason },
+            else => {},
+        };
+        try c.wait(token, .{ .deadline = .{ .raw = deadline, .clock = .awake } });
+        if (std.Io.Timestamp.now(c.io, .awake).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+    }
+}
+
+test "batches are all or nothing and never larger than the queue" {
+    var w: World = undefined;
+    const send_queue = 8 * 1024;
+    try w.init(.{ .send_queue = send_queue });
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    w.cb.pauseReceive();
+
+    const part: [3000]u8 = @splat(1);
+    try testing.expectError(error.MessageTooLarge, w.ca.sendBatch(w.reliable, &.{ &part, &part, &part }, true));
+    // Fill until a two-part batch no longer fits, then check it left nothing behind.
+    while (true) {
+        const before = w.ca.stats().queued;
+        w.ca.sendBatch(w.reliable, &.{ &part, &part }, true) catch |err| {
+            try testing.expectEqual(error.WouldBlock, err);
+            try testing.expect(w.ca.stats().queued <= before);
+            break;
+        };
+    }
+}
+
+test "a paused receiver still sees the remote end, after what it sent" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    w.cb.pauseReceive();
+    var sender: Sender = .{ .c = w.ca, .channel = w.reliable, .id = 0, .count = 20, .size = 700 };
+    try sender.run();
+    try std.Io.sleep(w.io(), .fromMilliseconds(200), .awake);
+    w.ca.abort();
+    // Never resumed: the end of the peer overrides the pause.
+    const result = try drainUntilClosed(w.cb, 700, 20);
+    try testing.expectEqual(@as(usize, 20), result.messages);
+    try testing.expectError(error.Closed, w.cb.send(w.reliable, "late", true));
+}
+
+test "close gives up on a remote that stops reading" {
+    var w: World = undefined;
+    try w.init(.{ .send_queue = 256 * 1024 });
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    w.cb.pauseReceive();
+    var payload: [1000]u8 = @splat(3);
+    // Keep the queue topped up until SCTP and the remote's window are full.
+    const until = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(2));
+    while (std.Io.Timestamp.now(w.io(), .awake).nanoseconds < until.nanoseconds) {
+        w.ca.send(w.reliable, &payload, true) catch |err| switch (err) {
+            error.WouldBlock => try std.Io.sleep(w.io(), .fromMilliseconds(1), .awake),
+            else => return err,
+        };
+    }
+    try testing.expect(w.ca.stats().queued > 0);
+    w.ca.close();
+    const result = try drainUntilClosed(w.ca, 0, 60);
+    try testing.expectEqual(rtc.Peer.CloseReason.closed, result.reason);
+    try testing.expect(w.ca.stats().abandoned > 0);
+}

@@ -163,12 +163,17 @@ const PollPoller = struct {
         _ = p.sockets.swapRemove(i);
     }
 
+    /// A wake datagram can be dropped when the socket's buffer is full, so
+    /// no wait outlasts this.
+    const max_wait_ns = 100 * std.time.ns_per_ms;
+
     pub fn wait(p: *PollPoller, wait_ns: ?u64, tokens: []usize) usize {
         const fds = p.fds.items;
+        const capped = @min(wait_ns orelse max_wait_ns, max_wait_ns);
         const ready = if (windows)
-            WindowsSocket.WSAPoll(fds.ptr, @intCast(fds.len), timeoutMs(wait_ns))
+            WindowsSocket.WSAPoll(fds.ptr, @intCast(fds.len), timeoutMs(capped))
         else
-            std.posix.poll(fds, timeoutMs(wait_ns)) catch return 0;
+            std.posix.poll(fds, timeoutMs(capped)) catch return 0;
         if (ready <= 0) return 0;
         var count: usize = 0;
         const start = if (p.next < fds.len) p.next else 0;

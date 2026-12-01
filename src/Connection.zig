@@ -78,7 +78,7 @@ pub const Event = union(enum) {
 };
 
 pub const Stats = struct {
-    /// Bytes in the send queue.
+    /// Bytes the send queue uses, including a 16-byte header per message.
     queued: usize,
     /// Bytes SCTP holds until they are acknowledged.
     unacknowledged: usize,
@@ -174,10 +174,10 @@ const Ring = struct {
         r.used -= span;
     }
 
-    fn count(r: *const Ring) usize {
+    fn countMessages(r: *const Ring) usize {
         var n: usize = 0;
         var offset: usize = 0;
-        while (r.peek(offset)) |record| : (offset += record.span) n += 1;
+        while (r.peek(offset)) |record| : (offset += record.span) n += @intFromBool(record.header.kind == .message);
         return n;
     }
 };
@@ -202,10 +202,15 @@ close_returned: bool = false,
 receive_paused: bool = false,
 close_requested: bool = false,
 abort_requested: bool = false,
+/// The peer has ended; set before its `closed` reaches the queue.
+ended: bool = false,
 send_blocked: bool = false,
 /// The runtime stopped forwarding because the receive queue was full.
 held: bool = false,
 abandoned: u64 = 0,
+
+// Runtime thread only.
+close_deadline: ?u64 = null,
 
 // Fixed at creation.
 handle: Runtime.Handle,
@@ -267,16 +272,19 @@ pub fn send(c: *Connection, channel: Peer.Channel, data: []const u8, binary: boo
 /// Queues all of `messages` on `channel`, in order, or none of them.
 pub fn sendBatch(c: *Connection, channel: Peer.Channel, messages: []const []const u8, binary: bool) SendError!void {
     var total: usize = 0;
-    for (messages) |m| total += recordSize(m.len);
+    for (messages) |m| {
+        if (m.len > c.max_outgoing) return error.MessageTooLarge;
+        total +|= recordSize(m.len);
+    }
 
     c.lock();
     defer c.unlock();
-    if (c.runtime == null or c.close_reason != null or c.close_requested) return error.Closed;
+    if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
     if (!c.isOpenLocked(channel)) return error.InvalidChannel;
     for (messages) |m| {
         if (c.remote_max_message != 0 and m.len > c.remote_max_message) return error.MessageTooLarge;
-        if (m.len > c.max_outgoing or recordSize(m.len) > c.outbound.bytes.len) return error.MessageTooLarge;
     }
+    if (total > c.outbound.bytes.len) return error.MessageTooLarge;
     if (total > c.outbound.bytes.len - c.outbound.used) {
         c.send_blocked = true;
         return error.WouldBlock;
@@ -301,7 +309,7 @@ pub fn sendBatch(c: *Connection, channel: Peer.Channel, messages: []const []cons
 pub fn closeChannel(c: *Connection, channel: Peer.Channel) SendError!void {
     c.lock();
     defer c.unlock();
-    if (c.runtime == null or c.close_reason != null or c.close_requested) return error.Closed;
+    if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
     if (!c.isOpenLocked(channel)) return error.InvalidChannel;
     const record = c.outbound.reserve(recordSize(0)) orelse {
         c.send_blocked = true;
@@ -313,7 +321,8 @@ pub fn closeChannel(c: *Connection, channel: Peer.Channel) SendError!void {
 }
 
 /// Closes gracefully once everything queued has reached SCTP; see
-/// `Peer.close`. Later sends fail with `error.Closed`.
+/// `Peer.close`. Later sends fail with `error.Closed`. If the queue has
+/// not drained within the peer's `close_timeout_ms`, the peer is aborted.
 pub fn close(c: *Connection) void {
     c.lock();
     defer c.unlock();
@@ -452,15 +461,7 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
     const paused = c.receive_paused;
     c.unlock();
 
-    if (abort_requested) {
-        p.abort();
-        c.lock();
-        c.abandoned += c.outbound.count();
-        c.outbound.consume(c.outbound.used);
-        c.abort_requested = false;
-        c.unlock();
-        return;
-    }
+    if (abort_requested) return c.abortPeer(p);
 
     var consumed: usize = 0;
     var dropped: u64 = 0;
@@ -485,13 +486,46 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
         c.send_blocked = false;
     }
     c.abandoned += dropped;
-    const close_now = c.close_requested and c.outbound.used == 0;
+    const close_requested = c.close_requested;
+    const drained = c.outbound.used == 0;
     c.unlock();
-    if (close_now) p.close(rt.now());
+    if (close_requested) {
+        const now = rt.now();
+        if (drained) {
+            p.close(now);
+        } else {
+            const deadline = c.close_deadline orelse now + @as(u64, p.config.close_timeout_ms) * std.time.ns_per_ms;
+            c.close_deadline = deadline;
+            // A remote that stops reading would otherwise hold the close forever.
+            if (now >= deadline) return c.abortPeer(p);
+        }
+    }
     c.unacknowledged.store(p.stats().bytes_unacknowledged, .release);
     if (wake) c.signal();
+    syncPause(p, paused);
+}
 
-    if (paused) p.pauseReceive() else p.resumeReceive();
+fn abortPeer(c: *Connection, p: *Peer) void {
+    p.abort();
+    c.lock();
+    c.abandoned += c.outbound.countMessages();
+    c.outbound.consume(c.outbound.used);
+    c.abort_requested = false;
+    c.unlock();
+    syncPause(p, false);
+}
+
+/// A peer that has ended delivers everything it holds even when the
+/// application paused receiving, so that `closed` can follow.
+fn syncPause(p: *Peer, paused: bool) void {
+    if (paused and !peerEnded(p)) p.pauseReceive() else p.resumeReceive();
+}
+
+fn peerEnded(p: *const Peer) bool {
+    return switch (p.getState()) {
+        .closed, .failed => true,
+        else => false,
+    };
 }
 
 /// Returns the peer's next event for the runtime's caller. Messages and
@@ -500,19 +534,31 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
 pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     var queued = false;
     defer if (queued) c.signal();
+    if (peerEnded(p)) {
+        c.lock();
+        const newly = !c.ended;
+        c.ended = true;
+        c.unlock();
+        if (newly) {
+            p.resumeReceive();
+            queued = true;
+        }
+    }
     while (true) {
         c.lock();
         const room = c.inbound.room();
-        const paused = c.receive_paused;
+        const paused = c.receive_paused and !c.ended;
         c.unlock();
         if (room < control_reserve) {
-            c.hold();
-            return null;
+            if (c.hold(room)) return null;
+            continue;
         }
-        const limit = if (paused) 0 else room - @sizeOf(Header);
+        // Messages leave room for channel events, so those keep flowing
+        // while the application catches up.
+        const limit = if (paused or room < control_reserve + @sizeOf(Header)) 0 else room - control_reserve - @sizeOf(Header);
         const event = p.pollEventWithin(limit) orelse {
-            if (!paused and p.holdsEvents()) c.hold();
-            return null;
+            if (paused or !p.holdsEvents() or c.hold(room)) return null;
+            continue;
         };
         switch (event) {
             .message => |m| {
@@ -520,17 +566,16 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
                 queued = true;
             },
             .connected => {
-                c.lock();
-                c.remote_max_message = p.remoteMaxMessageSize() orelse 0;
-                c.unlock();
                 c.queue(.{ .len = 0, .channel = undefined, .kind = .connected }, "", "");
                 queued = true;
                 return event;
             },
             .channel_open => |ch| {
-                const info = p.channelInfo(ch).?;
+                const info = p.channelInfo(ch) orelse return event;
                 c.lock();
                 if (ch.index < c.channels.len) c.channels[ch.index] = @as(u32, ch.generation) << 1 | 1;
+                // Channels open before `connected` is reported.
+                c.remote_max_message = p.remoteMaxMessageSize() orelse 0;
                 c.unlock();
                 c.queue(.{
                     .len = @intCast(info.label.len + info.protocol.len),
@@ -555,6 +600,7 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
             .closed => |reason| {
                 c.lock();
                 c.close_reason = reason;
+                c.ended = true;
                 c.unlock();
                 queued = true;
                 return event;
@@ -564,10 +610,14 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     }
 }
 
-fn hold(c: *Connection) void {
+/// Marks the runtime as waiting for the application to make room, unless
+/// it already has since `seen_room` was read; returns false to retry then.
+fn hold(c: *Connection, seen_room: usize) bool {
     c.lock();
+    defer c.unlock();
+    if (c.inbound.room() != seen_room) return false;
     c.held = true;
-    c.unlock();
+    return true;
 }
 
 /// Room was checked before the event was taken, and only the runtime adds
@@ -587,9 +637,10 @@ fn queue(c: *Connection, header: Header, first: []const u8, second: []const u8) 
 pub fn detach(c: *Connection) void {
     c.lock();
     c.runtime = null;
-    c.abandoned += c.outbound.count();
+    c.abandoned += c.outbound.countMessages();
     c.outbound.consume(c.outbound.used);
     if (c.close_reason == null) c.close_reason = .closed;
+    c.ended = true;
     c.unlock();
     c.signal();
     c.release();
@@ -610,7 +661,7 @@ test "ring wraps records and never splits one" {
     const wrapped = ring.reserve(three).?;
     @as(*Header, @ptrCast(wrapped.ptr)).* = .{ .len = 2 * record_align, .channel = undefined, .kind = .message };
     try std.testing.expectEqual(@intFromPtr(ring.bytes.ptr), @intFromPtr(wrapped.ptr));
-    try std.testing.expectEqual(@as(usize, 2), ring.count());
+    try std.testing.expectEqual(@as(usize, 2), ring.countMessages());
     ring.consume(ring.peek(0).?.span);
     const last = ring.peek(0).?;
     try std.testing.expectEqual(three + 2 * record_align, last.span);

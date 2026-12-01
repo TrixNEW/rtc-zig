@@ -99,6 +99,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[1], "--no-interleaving")) {
             implementation = "rtc-zig-data";
             interleaving = false;
+        } else if (std.mem.eql(u8, args[1], "--libc-allocator")) {
+            // Tells allocator retention apart from growth in rtc-zig itself.
+            counting.child = std.heap.c_allocator;
         } else return error.Usage;
     }
     if (args.len < 3) return error.Usage;
