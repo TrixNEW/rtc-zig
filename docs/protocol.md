@@ -55,7 +55,10 @@ and Bedrock's own configuration were not exercised.
   `*_ALT` hooks by Zig's constant-time P-256, P-384, and X25519, which cut a
   handshake's CPU time more than three times. On CPUs with AES and carry-less
   multiply instructions (decided at build time) AES-GCM is Zig's as well,
-  about twice as fast per record as Mbed TLS's.
+  about twice as fast per record as Mbed TLS's. A binary built for the native CPU
+  therefore stops with an illegal instruction on a CPU without them;
+  distributed builds should pass `-Dcpu=baseline`, which uses Mbed TLS's
+  AES with its own run-time AES-NI detection.
 - **DTLS 1.2 only.** Mbed TLS 3.6.7 implements TLS 1.3 but refuses DTLS 1.3,
   and Pion's released DTLS (v3.1.15) is 1.2 with 1.3 still in progress on its
   main branch, so no peer tested here would negotiate 1.3. Adding it would
