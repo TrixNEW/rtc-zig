@@ -1,38 +1,20 @@
-//! Thread-safe access to one runtime-owned peer, for applications that send
-//! and receive on threads other than the runtime's. Create one with
-//! `Runtime.attach`.
+//! Thread-safe access to one runtime-owned peer, from `Runtime.attach`.
+//! Protocol state stays on the runtime's thread; a connection holds two
+//! bounded queues under one lock.
 //!
-//! Protocol state stays on the runtime's thread. A connection only holds two
-//! bounded queues, copied into and out of under a per-connection lock:
-//!
-//! - `send` copies messages into the send queue and returns at once. It
-//!   fails with `error.WouldBlock` when the queue cannot take all of them,
-//!   and queues nothing in that case. The runtime moves queued messages into
-//!   SCTP in order as its send buffer allows. Once accepted, a message goes
-//!   to SCTP unless the connection ends first; messages dropped that way are
-//!   counted in `stats().abandoned`. `bufferedAmount` covers both queues.
-//! - The runtime copies incoming messages and channel events into the
-//!   receive queue. When the next message does not fit, it stays in SCTP,
-//!   counting against the receive window, until `receive` makes room.
-//!   `pauseReceive` stops new messages entirely; what is queued stays
-//!   readable. Once the peer ends, everything it received is delivered
-//!   even while paused, and `closed` is returned last.
-//!
-//! Waiting: `prepare` takes a token, then the caller checks for work
-//! (`receive`, or a `send` that would block), and `wait` sleeps until
-//! something happened after the token: an event was queued, the send queue
-//! drained after a `WouldBlock`, or the connection ended. Any number of
-//! threads may wait; spurious returns are possible.
-//!
-//! Threading: any thread may send, close, pause, and wait. One thread at a
-//! time may call `receive`, since the event it returns is borrowed until
-//! the next call. The runtime's allocator must be thread-safe, as the
-//! last `release` frees the connection on whichever thread makes it.
-//!
-//! Lifetime: `Runtime.attach` returns the connection with one reference,
-//! dropped by `release`. The runtime keeps its own until the peer is
-//! destroyed; from then on `send` fails with `error.Closed` while queued
-//! events stay readable.
+//! - `send` returns at once, or fails with `error.WouldBlock` and queues
+//!   nothing. Accepted messages reach SCTP in order unless the connection
+//!   ends first, which `stats().abandoned` counts.
+//! - Incoming messages wait in SCTP, against its receive window, until the
+//!   receive queue has room. `pauseReceive` stops new ones; once the peer
+//!   ends, everything received is delivered and `closed` comes last.
+//! - `prepare`, check for work, then `wait`, which returns once something
+//!   happened after the token. Any number of threads may wait.
+//! - Any thread may send, close, pause, and wait; one at a time may
+//!   `receive`, whose event is borrowed until the next call. The runtime's
+//!   allocator must be thread-safe. `release` drops the reference `attach`
+//!   returned; once the peer is destroyed sends fail with `error.Closed`
+//!   and queued events stay readable.
 
 const Connection = @This();
 
@@ -538,9 +520,8 @@ fn peerEnded(p: *const Peer) bool {
     };
 }
 
-/// Returns the peer's next event for the runtime's caller. Messages and
-/// channel events are copied into the receive queue instead of, or as well
-/// as, being returned; null means nothing more, or the queue is full.
+/// The peer's next event for the runtime's caller; messages and channel
+/// events also go to the receive queue. Null when none or the queue is full.
 pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     var queued = false;
     defer if (queued) c.signal();
@@ -667,7 +648,6 @@ test "ring wraps records and never splits one" {
     try std.testing.expect(ring.reserve(three) == null);
     try std.testing.expectEqual(@as(usize, 2 * record_align), ring.room());
     ring.consume(ring.peek(0).?.span);
-    // Three slots free at the start, two at the end: the record pads to the start.
     const wrapped = ring.reserve(three).?;
     @as(*Header, @ptrCast(wrapped.ptr)).* = .{ .len = 2 * record_align, .channel = no_channel, .kind = .message };
     try std.testing.expectEqual(@intFromPtr(ring.bytes.ptr), @intFromPtr(wrapped.ptr));

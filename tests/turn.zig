@@ -1,7 +1,3 @@
-//! A peer behind a TURN relay: the direct path is blocked, so ICE has to pick
-//! the relayed candidate, and every datagram goes through a minimal TURN
-//! server implementing RFC 8656 allocations, permissions, and channels.
-
 const std = @import("std");
 const rtc = @import("rtc");
 const stun = rtc.stun;
@@ -172,7 +168,6 @@ test "connects and carries data through a TURN relay" {
     var sent = false;
     for (0..3000) |_| {
         while (a.pollTransmit(now, &buffer)) |t| {
-            // Only the relay path exists: A's own address is unreachable from B.
             if (t.socket < 2) continue;
             try server.fromClient(a_address, t.data);
         }

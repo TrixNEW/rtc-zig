@@ -1,5 +1,3 @@
-//! `Connection` driven from other threads while a runtime thread polls.
-
 const std = @import("std");
 const rtc = @import("rtc");
 const testing = std.testing;
@@ -203,7 +201,6 @@ test "concurrent senders reach a paused and resumed receiver in order" {
     try testing.expectEqual(@as(u32, 12_000), receiver.received);
     var blocked: u64 = 0;
     for (senders) |s| blocked += s.would_block;
-    // A 64 KiB queue cannot hold 12 MB, so senders must have been pushed back.
     try testing.expect(blocked > 0);
     try testing.expectEqual(@as(u64, 0), w.ca.stats().abandoned);
 }
@@ -219,8 +216,6 @@ test "a full send queue refuses at once and bounds what is buffered" {
     var payload: [1000]u8 = @splat(7);
     var accepted: usize = 0;
     var refused: usize = 0;
-    // Push for two seconds. Once both queues are full, only the window
-    // probes the paused receiver still takes let anything more through.
     const until_full = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(2));
     while (std.Io.Timestamp.now(w.io(), .awake).nanoseconds < until_full.nanoseconds) {
         w.ca.send(w.reliable, &payload, true) catch |err| switch (err) {
@@ -236,7 +231,6 @@ test "a full send queue refuses at once and bounds what is buffered" {
     try testing.expect(refused > 100);
     const sctp = rtc.SctpConfig{};
     try testing.expect(w.ca.bufferedAmount() <= send_queue + sctp.send_buffer);
-    // Both send buffers plus the receiver's window and its overcommit.
     try testing.expect(accepted * payload.len <= send_queue + sctp.send_buffer + sctp.receive_buffer * 5 / 4 + 4096);
     const huge = try testing.allocator.alloc(u8, send_queue + 1);
     defer testing.allocator.free(huge);
@@ -286,7 +280,6 @@ test "destroying a peer wakes waiters and ends both sides of the connection" {
     try testing.expect(closed_b != null);
     try testing.expectError(error.Closed, w.cb.send(w.reliable, "late", true));
 
-    // The other side hears nothing after the destroy, so close it from its own thread.
     w.ca.abort();
     ta.join();
     try testing.expect(closed_a != null);
@@ -350,7 +343,6 @@ test "batches are all or nothing and never larger than the queue" {
 
     const part: [3000]u8 = @splat(1);
     try testing.expectError(error.MessageTooLarge, w.ca.sendBatch(w.reliable, &.{ &part, &part, &part }, true));
-    // Fill until a two-part batch no longer fits, then check it left nothing behind.
     while (true) {
         const before = w.ca.stats().queued;
         w.ca.sendBatch(w.reliable, &.{ &part, &part }, true) catch |err| {
@@ -371,7 +363,6 @@ test "a paused receiver still sees the remote end, after what it sent" {
     try sender.run();
     try std.Io.sleep(w.io(), .fromMilliseconds(200), .awake);
     w.ca.abort();
-    // Never resumed: the end of the peer overrides the pause.
     const result = try drainUntilClosed(w.cb, 700, 20);
     try testing.expectEqual(@as(usize, 20), result.messages);
     try testing.expectError(error.Closed, w.cb.send(w.reliable, "late", true));
@@ -384,7 +375,6 @@ test "close gives up on a remote that stops reading" {
     try waitOpen(w.ca, w.reliable);
     w.cb.pauseReceive();
     var payload: [1000]u8 = @splat(3);
-    // Keep the queue topped up until SCTP and the remote's window are full.
     const until = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(2));
     while (std.Io.Timestamp.now(w.io(), .awake).nanoseconds < until.nanoseconds) {
         w.ca.send(w.reliable, &payload, true) catch |err| switch (err) {

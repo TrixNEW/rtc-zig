@@ -45,7 +45,6 @@ pub const Config = struct {
     /// peer then advertises as its server-reflexive candidate.
     stun_servers: []const IpAddress = &.{},
     max_peers: u32 = 10_000,
-    /// Set by `initShards`.
     shard: ?Shard = null,
 };
 
@@ -595,9 +594,8 @@ fn forgetUfrag(rt: *Runtime, index: u32, ufrag: [8]u8) void {
     if (rt.ufrags.get(ufrag) == index) _ = rt.ufrags.remove(ufrag);
 }
 
-/// Keeps the ufrag table in step with the peer's credentials across ICE
-/// restarts: the new ufrag is routed at once, the old one until the remote
-/// has moved to the new credentials.
+/// Routes a restarted peer's new ufrag at once and its old one until the
+/// remote has moved to the new credentials.
 fn trackUfrag(rt: *Runtime, index: u32, p: *Peer) void {
     const slot = &rt.slots.items[index];
     const current = p.agent.localUfrag()[0..8].*;
@@ -699,9 +697,8 @@ fn queueEvents(rt: *Runtime, index: u32) void {
     slot.has_events = true;
 }
 
-/// Keeps a sharded peer's connected socket on its selected, verified path on
-/// the shared port, and closes it once the peer has ended so a new peer for
-/// the same remote is not shadowed by it.
+/// Keeps a sharded peer's connected socket on its verified path, closing it
+/// once the peer ends so it cannot shadow a new peer for the same remote.
 fn trackConnected(rt: *Runtime, index: u32, p: *Peer) void {
     const slot = &rt.slots.items[index];
     const wanted: ?IpAddress = blk: {

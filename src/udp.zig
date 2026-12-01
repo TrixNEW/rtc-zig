@@ -37,9 +37,8 @@ pub const Socket = switch (builtin.os.tag) {
     else => PosixSocket,
 };
 
-/// Waits on many sockets at once and can be woken from other threads.
-/// Each socket is registered with a nonzero token that `wait` hands back
-/// when it is readable.
+/// Waits on many sockets, returning the nonzero token each was registered
+/// with; other threads can wake it.
 pub const Poller = if (builtin.os.tag == .linux) EpollPoller else PollPoller;
 
 fn timeoutMs(wait_ns: ?u64) i32 {
@@ -322,11 +321,9 @@ const LinuxSocket = struct {
         _ = linux.setsockopt(handle, level, name, std.mem.asBytes(&value), @sizeOf(c_int));
     }
 
-    /// Makes the kernel hand each STUN message of this socket's reuseport
-    /// group to the socket at the index the message names: the first byte
-    /// of the transaction ID for responses, the first character of the
-    /// USERNAME for requests. Anything else, or an index of `shards` or
-    /// more, falls back to the kernel's flow hash.
+    /// Steers each STUN message to the reuseport socket it names: the first
+    /// transaction ID byte for responses, the first USERNAME character for
+    /// requests. Anything else falls back to the kernel's flow hash.
     pub fn steer(s: *LinuxSocket, shards: u8) !void {
         const program = steeringProgram(shards);
         const fprog: extern struct { len: u16, filter: [*]const Bpf } = .{ .len = program.len, .filter = &program };

@@ -472,7 +472,6 @@ test "handshake verifies fingerprints and carries data" {
     var plain: [net.max_datagram]u8 = undefined;
     try testing.expectEqualStrings("hello", (try pair.server.read(&plain)).?);
 
-    // Replaying a record must not deliver it twice.
     try pair.server.feed(0, record[0..len]);
     try testing.expect(try pair.server.read(&plain) == null);
 

@@ -269,9 +269,8 @@ pub const Agent = struct {
         a.recomputePriorities();
     }
 
-    /// Starts over with fresh local credentials (RFC 8445 section 9). The
-    /// current path keeps carrying data, and consent keeps running on the old
-    /// credentials, until the new checks select another.
+    /// Starts over with fresh local credentials (RFC 8445 section 9); the
+    /// current path and its consent carry on until new checks select another.
     pub fn restart(a: *Agent) void {
         // A restart retried before the answer keeps the credentials the remote knows.
         if (!a.restart_pending) {
@@ -1202,7 +1201,6 @@ test "consent expires without responses" {
     defer t.deinit();
     try testing.expectEqual(State.connected, a.state);
 
-    // The peer disappears: nothing is delivered any more.
     var saw_disconnected = false;
     const start = t.now;
     while (t.now < start + 40 * std.time.ns_per_s and a.state != .failed) {
@@ -1292,14 +1290,12 @@ test "an ICE restart keeps answering the old credentials" {
     _ = drain(&t.b_out);
     a.restart();
     try testing.expect(a.previousUfrag() != null);
-    // Until the new answer arrives, b still checks consent with what it knows.
     t.now += 10 * std.time.ns_per_s;
     try b.sendConsent(t.now, &t.b_out);
     try testing.expectEqual(@as(usize, 1), try deliverFrom(t.now, &t.b_out, t.b_address, &a, &t.a_out));
     try testing.expectEqual(@as(usize, 1), try deliverFrom(t.now, &t.a_out, t.a_address, &b, &t.b_out));
     try testing.expectEqual(t.now, b.last_response);
 
-    // a's own consent keeps running too, and its timer moves forward.
     try a.handleTimeout(a.consent_at, &t.a_out);
     try testing.expect(a.timeout().? > a.consent_at - 1);
     try testing.expectEqual(State.connected, a.state);
@@ -1320,7 +1316,6 @@ test "peer-reflexive candidates from requests are capped" {
     defer a_out.deinit(testing.allocator);
     var b_out: net.Outbox = .init(64);
     defer b_out.deinit(testing.allocator);
-    // One remote that knows its credentials claims to be at twenty addresses.
     for (0..20) |i| {
         var transaction: stun.TransactionId = undefined;
         seed.random().bytes(&transaction);
@@ -1328,7 +1323,6 @@ test "peer-reflexive candidates from requests are capped" {
         _ = try deliverFrom(0, &a_out, try IpAddress.parse("192.0.2.1", @intCast(3000 + i)), &b, &b_out);
     }
     try testing.expectEqual(@as(usize, max_peer_reflexive), b.remote.items.len);
-    // A response per request, plus at most one triggered check per learned address.
     try testing.expect(drain(&b_out) <= 20 + max_peer_reflexive);
 }
 
@@ -1369,7 +1363,6 @@ test "a lite agent keeps its first selected address" {
     defer t.deinit();
     try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
 
-    // The remote spoofs a victim's address with a nominating, high-priority request.
     var transaction: stun.TransactionId = undefined;
     seed.random().bytes(&transaction);
     try a.writeCheck(0, t.b_address, &transaction, b.localUfrag(), true, &t.a_out);
@@ -1398,7 +1391,6 @@ test "a lite agent follows one nomination after an ICE restart" {
     _ = drain(&t.a_out);
     _ = drain(&t.b_out);
 
-    // The remote restarts from a new network and nominates its new address.
     a.restart();
     try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
     b.restart();
@@ -1411,6 +1403,5 @@ test "a lite agent follows one nomination after an ICE restart" {
         try a.writeCheck(0, t.b_address, &transaction, b.localUfrag(), true, &t.a_out);
         _ = try deliverFrom(t.now, &t.a_out, from, &b, &t.b_out);
     }
-    // The first nomination moves the path; the next one cannot.
     try testing.expect(b.selectedPath().?.remote.eql(&moved));
 }

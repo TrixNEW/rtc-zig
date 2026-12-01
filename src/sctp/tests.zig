@@ -1,5 +1,3 @@
-//! Two associations over a seeded, lossy, reordering, duplicating link.
-
 const std = @import("std");
 const Association = @import("Association.zig");
 const chunk = @import("chunk.zig");
@@ -330,7 +328,6 @@ test "stream reset completes in both directions" {
     }.f);
     try testing.expectEqual(@as(usize, 1), sim.b.received.items.len);
 
-    // The stream is reusable from SSN 0 afterwards.
     try sim.a.association.send(1, 53, "after", .{});
     try sim.runUntil(60_000, struct {
         fn f(s: *Sim) bool {
@@ -422,7 +419,6 @@ test "survives garbage with valid checksums" {
         std.mem.writeInt(u16, buffer[0..2], 5000, .big);
         std.mem.writeInt(u16, buffer[2..4], 5000, .big);
         std.mem.writeInt(u32, buffer[4..8], tag, .big);
-        // Plausible chunk headers reach deeper into the parsers.
         const kinds = [_]u8{ 0, 3, 4, 5, 7, 10, 130, 192, 6, 1, 2 };
         buffer[12] = kinds[r.uintLessThan(usize, kinds.len)];
         std.mem.writeInt(u16, buffer[14..16], @intCast(@min(len - 12, 4 + r.uintLessThan(usize, 64))), .big);
@@ -496,8 +492,6 @@ test "a deferred reset delivers every replayed message" {
     defer sim.deinit();
     try sim.connect();
     const b = &sim.b;
-    // The peer resets stream 1 once TSN cum+1 arrives, then sends the new
-    // incarnation's first message before that last old one.
     try inject(b, struct {
         fn f(w: *chunk.Writer, a: *Association) void {
             const v = w.chunk(.reconfig, 0, 20).?;
@@ -635,7 +629,6 @@ fn unsentWhenSmallArrives(config: Association.Config) !usize {
 }
 
 test "with I-DATA a small message overtakes a large one on another stream" {
-    // With DATA it waits until every fragment of the large one has a TSN.
     try testing.expectEqual(@as(usize, 0), try unsentWhenSmallArrives(plain));
     try testing.expect(try unsentWhenSmallArrives(interleaved) > 150 * 1024);
 }
@@ -652,7 +645,6 @@ test "I-DATA keeps each stream in order while streams interleave" {
     while (sim.now < deadline and (sent[0] < count or sent[1] < count or !sim.a.association.sender.?.idle())) {
         for ([_]u16{ 1, 3 }, 0..) |stream, side| {
             while (sent[side] < count) {
-                // Stream 1 carries large messages, stream 3 small ones.
                 const size: usize = if (side == 0) 20_000 + sent[side] * 7 else 50 + sent[side];
                 sim.a.association.send(stream, 53, payload(&buffer, sent[side], size), .{}) catch break;
                 sent[side] += 1;
@@ -757,7 +749,6 @@ test "I-DATA rejects the chunk type it replaces and inconsistent fragments" {
         try inject(&sim.b, injectIData(3, 1, "end at 3"));
         try sim.b.drain();
         try testing.expect(sim.b.closed == null);
-        // A second end for the same message.
         try inject(&sim.b, injectIData(1, 1, "end at 1"));
         try sim.b.drain();
         try testing.expectEqual(Association.CloseReason.protocol_error, sim.b.closed.?);
@@ -791,7 +782,6 @@ test "I-DATA completes large messages started on many streams at once" {
     var sent: usize = 0;
     var round: usize = 0;
     const deadline = sim.now + 600_000 * ms;
-    // Together far more than the receiver's 1 MiB buffer.
     while (sim.b.received.items.len < 2 * streams.len) : (round += 1) {
         if (sim.now >= deadline) return error.TestTimeout;
         while (sent < 2 * streams.len) {

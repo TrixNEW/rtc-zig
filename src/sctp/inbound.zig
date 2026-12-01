@@ -902,7 +902,6 @@ test "deferred reset replays data for the new stream" {
     defer r.deinit();
     _ = try r.receive(dataChunk(1, 0, whole, "old0"));
     try testing.expect(!try r.requestReset(2, &.{1}));
-    // The new incarnation of the stream starts at SSN 0 before the last old message arrived.
     _ = try r.receive(dataChunk(3, 0, whole, "new0"));
     _ = try r.receive(dataChunk(2, 1, whole, "old1"));
     try r.completeDeferred();
@@ -927,7 +926,6 @@ test "an interrupted assembly still completes after a gap" {
     defer r.deinit();
     _ = try r.receive(dataChunk(50, 0, .{ .begin = true }, "ab"));
     _ = try r.receive(dataChunk(51, 0, .{}, "cd"));
-    // TSN 52 is lost for now; 53 arrives first.
     _ = try r.receive(dataChunk(53, 0, .{ .end = true }, "gh"));
     try testing.expect(r.pollDelivery() == null);
     _ = try r.receive(dataChunk(52, 0, .{}, "ef"));
@@ -940,12 +938,10 @@ test "a peer ignoring the window cannot grow memory past the hard limit" {
     defer r.deinit();
     var payload: [1000]u8 = undefined;
     @memset(&payload, 'x');
-    // Middle fragments of a message that never ends, each the next TSN.
     var tsn: u32 = 1;
     while (tsn < 2000) : (tsn += 1) _ = try r.receive(dataChunk(tsn, 0, .{}, &payload));
     try testing.expect(r.held <= r.hardLimit());
 
-    // Whole ordered messages that wait forever for SSN 0.
     var s = Receiver.init(testing.allocator, 1, 4096, false);
     defer s.deinit();
     tsn = 1;
@@ -957,7 +953,6 @@ test "a peer ignoring the window cannot grow memory past the hard limit" {
 test "tiny fragments within the window stay bounded in count" {
     var r = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer r.deinit();
-    // Out of order, so none of them can join the in-order assembly.
     var tsn: u32 = 3;
     while (tsn < 60_000) : (tsn += 1) _ = try r.receive(dataChunk(tsn, 0, .{}, "m"));
     try testing.expect(r.fragments.items.len <= r.countLimit());
@@ -973,7 +968,6 @@ test "a large message completes once a slow application drains" {
     const limit = 1 << 20;
     var r = Receiver.init(testing.allocator, 1, limit, false);
     defer r.deinit();
-    // The application has left a full window of messages undelivered.
     var filler: [1024]u8 = undefined;
     @memset(&filler, 'f');
     var tsn: u32 = 1;
@@ -983,8 +977,6 @@ test "a large message completes once a slow application drains" {
         ssn += 1;
     }) try testing.expectEqual(Outcome.accepted, try r.receive(dataChunk(tsn, ssn, whole, &filler)));
 
-    // A message larger than the overcommit arrives as in-order fragments,
-    // each one retransmitted until it is taken.
     var fragment: [1148]u8 = undefined;
     @memset(&fragment, 'm');
     const count = 384 * 1024 / fragment.len + 1;
@@ -1000,7 +992,6 @@ test "a large message completes once a slow application drains" {
                 sent += 1;
             },
             .dropped => {
-                // Stalled on the window: the application catches up.
                 try testing.expect(!drained);
                 while (r.pollDelivery()) |_| {}
                 drained = true;
@@ -1030,7 +1021,6 @@ test "undelivered tiny messages are charged an overhead each" {
 test "fragmented ordered messages cannot get past the pending count" {
     var r = Receiver.init(testing.allocator, 1, 1 << 20, false);
     defer r.deinit();
-    // Two-fragment messages with SSN 1, 2, 3, ..., while SSN 0 never comes.
     var tsn: u32 = 1;
     var ssn: u16 = 1;
     while (ssn < 20_000) : (ssn += 1) {
@@ -1039,7 +1029,6 @@ test "fragmented ordered messages cannot get past the pending count" {
         tsn += 2;
     }
     try testing.expect(r.pending_count <= r.countLimit());
-    // The message everything waits for is still taken.
     _ = try r.receive(dataChunk(tsn, 0, whole, "zero"));
     try testing.expectEqualStrings("zero", r.pollDelivery().?.data);
 }
@@ -1077,7 +1066,6 @@ test "random I-DATA and DATA traffic keeps the receiver's accounting exact" {
             for (0..3000) |_| {
                 switch (random.uintLessThan(u8, 20)) {
                     0 => {
-                        // Skip ahead, abandoning whatever is in progress.
                         var value: [12]u8 = undefined;
                         std.mem.writeInt(u32, value[0..4], r.cumulative_tsn +% random.uintLessThan(u32, 40), .big);
                         std.mem.writeInt(u16, value[4..6], random.uintLessThan(u16, 3), .big);

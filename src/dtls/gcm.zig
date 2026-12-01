@@ -211,7 +211,6 @@ test "matches the AES-GCM test vectors" {
         defer mbedtls_gcm_free(&ctx);
         try testing.expectEqual(0, mbedtls_gcm_setkey(&ctx, c.MBEDTLS_CIPHER_ID_AES, key_bytes.ptr, @intCast(key_bytes.len * 8)));
 
-        // In place, the way the record layer calls it.
         var buffer = plain;
         var computed: [16]u8 = undefined;
         try testing.expectEqual(0, mbedtls_gcm_crypt_and_tag(&ctx, c.MBEDTLS_GCM_ENCRYPT, buffer.len, &iv, iv.len, &ad, ad.len, &buffer, &buffer, 16, &computed));

@@ -37,10 +37,8 @@ pub const Config = struct {
     /// Announce that packets may skip the CRC32c (RFC 9653), which DTLS
     /// makes redundant. Peers that do not know it ignore it.
     zero_checksum: bool = true,
-    /// Offer user message interleaving (RFC 8260): fragments of messages on
-    /// different streams share the wire, so a small message is not stuck
-    /// behind a large one on another channel. Used only if the peer offers
-    /// it too; otherwise DATA chunks are used as before.
+    /// Offer message interleaving (RFC 8260), so a small message is not stuck
+    /// behind a large one on another stream. Used only if the peer offers it.
     interleaving: bool = true,
 };
 
@@ -118,7 +116,6 @@ outbound_streams: u16 = 0,
 inbound_streams: u16 = 0,
 forward_tsn: bool = false,
 reconfig: bool = false,
-/// The peer accepts zero checksums.
 zero_checksum: bool = false,
 /// Both sides support I-DATA (RFC 8260), so messages interleave across streams.
 interleaving: bool = false,

@@ -1,5 +1,3 @@
-//! Two runtimes talking over real loopback UDP sockets.
-
 const std = @import("std");
 const rtc = @import("rtc");
 const testing = std.testing;
@@ -366,7 +364,6 @@ test "tasks posted from other threads run in order and wake the runtime" {
     for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, Poster.run, .{ &rt, counters[i * per_thread ..][0..per_thread], io });
     defer for (threads) |t| t.join();
 
-    // Without wakeups, this timeout would make the test take minutes.
     const start = rt.now();
     while (done < counters.len) try rt.poll(60 * std.time.ns_per_s);
     try testing.expect(rt.now() - start < 10 * std.time.ns_per_s);

@@ -1,5 +1,3 @@
-//! Full-stack peers over a simulated network: SDP, ICE, DTLS, SCTP, and DCEP.
-
 const std = @import("std");
 const rtc = @import("rtc");
 const testing = std.testing;
@@ -229,7 +227,6 @@ test "peers connect, open channels in band, and exchange messages" {
     try testing.expectEqualStrings("UnreliableDataChannel", info.label);
     try testing.expect(!info.ordered);
     try testing.expectEqual(@as(?u16, 0), info.max_retransmits);
-    // The answerer is the DTLS client by default, so the offerer's streams are odd.
     try testing.expectEqual(@as(?u16, 1), n.a.peer.channelInfo(channels[0]).?.stream);
 
     try n.a.peer.send(channels[0], "hello", false);
@@ -453,7 +450,6 @@ test "ICE restart keeps the connection and consent alive" {
     try testing.expect(!std.mem.eql(u8, &old_ufrag_b, n.b.peer.agent.localUfrag()));
     try deliversBothWays(&n, channels[0], "after restart");
 
-    // Outlive the 30-second consent expiry to verify the new credentials are in use.
     const until = n.now + 40 * std.time.ns_per_s;
     while (n.now < until) _ = try n.step();
     try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
@@ -470,7 +466,6 @@ test "an ICE restart survives signaling slower than the consent timeout" {
     try n.runUntil(10_000, bothConnected);
 
     try n.a.peer.restartIce();
-    // The new offer takes longer to arrive than consent would survive on its own.
     const until = n.now + 40 * std.time.ns_per_s;
     while (n.now < until) _ = try n.step();
     try testing.expectEqual(rtc.Peer.State.connected, n.a.peer.getState());
@@ -562,7 +557,6 @@ test "a paused receiver holds its window shut without failing and resumes in ord
     const total = 2000;
     try sendSequenced(n.a.peer, channels[0], &next, total, 4000);
     try n.a.peer.send(channels[1], "unreliable while paused", true);
-    // Far longer than the retransmission budget of an unresponsive peer.
     for (0..12) |_| {
         try runFor(&n, 10_000);
         try sendSequenced(n.a.peer, channels[0], &next, total, 4000);
@@ -607,7 +601,6 @@ test "a peer that ends while paused delivers what it received before closed" {
     try runFor(&n, 2_000);
     try testing.expectEqual(@as(usize, 0), n.b.messages.items.len);
 
-    // The remote aborts; the paused side learns of it at once but holds the events.
     n.a.peer.abort();
     try runFor(&n, 1_000);
     try testing.expectEqual(rtc.Peer.State.failed, n.b.peer.getState());

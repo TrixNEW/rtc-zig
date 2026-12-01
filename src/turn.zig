@@ -413,7 +413,6 @@ test "refreshes in flight do not leave timers in the past" {
     c.requests.clearRetainingCapacity();
 
     var now: u64 = 600 * s;
-    // The server never answers: retransmissions back off until the refresh fails.
     var rounds: usize = 0;
     while (c.state == .allocated) : (rounds += 1) {
         try c.handleTimeout(now, &outbox);

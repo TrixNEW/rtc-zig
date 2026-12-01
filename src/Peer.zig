@@ -1,50 +1,29 @@
-//! A WebRTC peer connection limited to data channels, driven Sans-I/O.
+//! A WebRTC peer connection limited to data channels, driven Sans-I/O: feed
+//! datagrams to `handleReceive`, call `handleTimeout` at `timeout()`, send
+//! what `pollTransmit` returns, and drain `pollEvent`.
 //!
-//! The caller feeds datagrams with `handleReceive`, drives time with
-//! `handleTimeout` at `timeout()`, sends what `pollTransmit` produces, and
-//! drains `pollEvent`. Nothing here owns a socket, a thread, or a clock.
+//! - `create` heap-allocates; `destroy` frees at once without telling the
+//!   remote (`close` first for that). Not thread-safe; `notify` only flags
+//!   work and must not call back into the peer.
+//! - `send` copies. Event data is borrowed until the next `pollEvent`,
+//!   `handleReceive`, or `handleTimeout`. Undrained messages hold the SCTP
+//!   receive window, and DCEP and resets act only as events are polled.
+//! - `send` succeeding means queued: reliable messages are retransmitted
+//!   until acknowledged or the association fails, others dropped only by
+//!   their channel's policy. A full `sctp.send_buffer` gives
+//!   `error.WouldBlock`; `buffered_amount_low` follows as it drains.
+//! - `pauseReceive` stops `pollEvent` at the next message while ICE, DTLS,
+//!   and SCTP carry on; held messages fill the window and throttle the
+//!   remote. Events behind a held message wait with it. One window per
+//!   association, so pausing is per peer.
+//! - `close` sends queued data, then shuts SCTP and DTLS down; `abort` stops
+//!   at once. A failure or `connect_timeout_ms` ends the peer: `getState`
+//!   changes at once, and `pollEvent` delivers what was received, then
+//!   `channel_closed` per open channel, then `closed`. A paused peer holds
+//!   these until resumed.
 //!
-//! Ownership and lifetime:
-//! - A peer is heap allocated by `create` and must not be copied; `destroy`
-//!   releases everything it owns, immediately and without notifying the remote
-//!   (use `close` first for that).
-//! - Data passed to `send` is copied. Message data in an event is borrowed
-//!   until the next `pollEvent`, `handleReceive`, or `handleTimeout`. A
-//!   transmit's data lives in the caller's buffer.
-//! - A peer is not thread-safe; call it from one thread at a time. It never
-//!   calls back into the caller, except through `notify`, which only flags
-//!   that there is work and must not call into the peer.
-//! - Events must be drained: undelivered messages count against the SCTP
-//!   receive window, and DCEP and stream resets are acted on as they are polled.
-//!
-//! Receiving:
-//! - `pauseReceive` stops `pollEvent` at the next undelivered message. ICE,
-//!   DTLS, SCTP acknowledgments, retransmissions, and timers carry on; the
-//!   held messages fill the receive window, which stops the remote sending
-//!   more. Events queued behind a held message wait with it, so nothing is
-//!   reordered. Pausing is per peer: SCTP has one window per association.
-//!
-//! Sending and backpressure:
-//! - `send` succeeding means the message is queued, not delivered. Reliable
-//!   messages are retransmitted until acknowledged or the association fails.
-//!   Messages on channels with `max_retransmits` or `max_lifetime_ms` are
-//!   dropped only under that policy.
-//! - When the send buffer (`sctp.send_buffer`) is full, `send` returns
-//!   `error.WouldBlock` and nothing is queued. `buffered_amount_low` follows
-//!   once `bufferedAmount` falls to the channel's threshold.
-//!
-//! Closing and failure:
-//! - `close` lets queued data out, then shuts SCTP and DTLS down; `abort`
-//!   sends ABORT and close_notify immediately. Both are idempotent.
-//! - ICE, DTLS, or SCTP failure, and `connect_timeout_ms` passing, end the
-//!   peer. `getState` changes at once; `pollEvent` first delivers every
-//!   message already received, then `channel_closed` for each open channel,
-//!   then one `closed` carrying the reason. A paused peer holds these back
-//!   until it is resumed.
-//!
-//! Security: the remote is authenticated only by the DTLS fingerprint in its
-//! description. The application must make sure that description reached it
-//! over an authenticated channel; rtc-zig cannot tell a forged one apart.
+//! The remote is authenticated only by the DTLS fingerprint in its
+//! description, which must reach us over an authenticated channel.
 
 const Peer = @This();
 
@@ -644,9 +623,7 @@ pub fn pollEvent(p: *Peer) ?Event {
     return p.pollEventWithin(std.math.maxInt(usize));
 }
 
-/// Like `pollEvent`, but stops before a message larger than `limit` bytes,
-/// leaving it queued, so a caller copying messages into a bounded queue can
-/// take only what fits.
+/// Like `pollEvent`, but leaves a message larger than `limit` bytes queued.
 pub fn pollEventWithin(p: *Peer, limit: usize) ?Event {
     const message_limit = if (p.receive_paused) 0 else limit;
     while (true) {

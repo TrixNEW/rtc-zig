@@ -108,7 +108,6 @@ pub const Sender = struct {
 
     streams: std.array_hash_map.Auto(u16, Stream) = .empty,
     round_robin: usize = 0,
-    /// I-DATA was negotiated.
     interleaving: bool = false,
     /// Without I-DATA, the one stream whose current message is being cut.
     busy: ?u16 = null,
@@ -225,7 +224,6 @@ pub const Sender = struct {
         return s.outstanding.len == 0 and !s.hasUnsent();
     }
 
-    // ponytail: scans every stream, fine for the few channels data channels use.
     fn hasUnsent(s: *const Sender) bool {
         for (s.streams.values()) |st| if (st.queue.len > 0 or st.current != null) return true;
         return false;
@@ -262,9 +260,7 @@ pub const Sender = struct {
         return (s.mtu - chunk.common_header_len - header) & ~@as(usize, 3);
     }
 
-    /// The message to cut the next chunk from, and its stream's index. Without
-    /// I-DATA, a message is finished before another starts; with it, each
-    /// stream has one in progress and the caller moves on a stream per chunk.
+    /// The message to cut the next chunk from, and its stream's index.
     fn nextMessage(s: *Sender, now: u64) ?struct { *Message, usize } {
         if (s.busy) |id| {
             const index = s.streams.getIndex(id).?;
@@ -686,9 +682,8 @@ pub const Sender = struct {
         if (s.advanced_ack != s.cumulative_ack) s.forward_tsn_needed = true;
     }
 
-    /// Writes FORWARD-TSN with the highest abandoned SSN of each ordered
-    /// stream, or I-FORWARD-TSN with the highest abandoned MID of each stream
-    /// and direction.
+    /// Writes FORWARD-TSN, or I-FORWARD-TSN, naming the highest abandoned
+    /// message of each stream.
     pub fn writeForwardTsn(s: *Sender, w: *chunk.Writer) bool {
         if (!s.forward_tsn_needed) return true;
         if (s.advanced_ack == s.cumulative_ack) {

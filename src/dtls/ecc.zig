@@ -236,7 +236,6 @@ test "ECDH agrees on every supported group" {
         try testing.expectEqual(0, mbedtls_ecdh_compute_shared(&grp, &z_b, &q_a, &d_b, null, null));
         try testing.expectEqual(0, c.mbedtls_mpi_cmp_mpi(&z_a, &z_b));
 
-        // Mbed TLS's generic multiplication gives the same public key.
         var q_ref: c.mbedtls_ecp_point = undefined;
         c.mbedtls_ecp_point_init(&q_ref);
         defer c.mbedtls_ecp_point_free(&q_ref);
@@ -263,7 +262,6 @@ test "ECDSA signatures verify and tampering is caught" {
         defer c.mbedtls_ecp_point_free(&q);
         try testing.expectEqual(0, mbedtls_ecdh_gen_public(&grp, &d, &q, testRng, &prng));
 
-        // Hashes shorter and longer than the group order both work.
         for ([_]usize{ 20, 32, 48, 64 }) |hash_len| {
             var hash: [64]u8 = undefined;
             prng.fill(&hash);

@@ -1,8 +1,3 @@
-//! Deterministic mutational fuzzing of every parser and state machine that
-//! takes network input. Each target starts from valid samples and applies
-//! seeded bit flips, truncations, insertions, and splices, so failures
-//! reproduce exactly. `-Dfuzz-iterations` scales the work.
-
 const std = @import("std");
 const rtc = @import("rtc");
 const options = @import("options");
@@ -198,7 +193,6 @@ test "fuzz full peer datagrams from an authenticated path" {
         while (pair.b.pollTransmit(pair.now, &sink)) |t| pair.a.handleReceive(pair.now, rtc.socket_ip4, pair.b_address, t.data);
         if (i % 64 == 0) try pair.exchange(false);
     }
-    // DTLS discards forged records, so the connection survives everything above.
     try testing.expectEqual(rtc.Peer.State.connected, pair.b.getState());
 }
 
@@ -207,7 +201,6 @@ test "fuzz SCTP and DCEP behind DTLS" {
     try pair.init(5);
     defer pair.deinit();
 
-    // Plaintext SCTP packets go straight into the association, past DTLS.
     var m: Mutator = .init(6);
     const r = m.prng.random();
     const association = &pair.b.association;
@@ -218,15 +211,11 @@ test "fuzz SCTP and DCEP behind DTLS" {
         std.mem.writeInt(u16, packet[0..2], 5000, .big);
         std.mem.writeInt(u16, packet[2..4], 5000, .big);
         std.mem.writeInt(u32, packet[4..8], association.local_tag, .big);
-        // The peers negotiated I-DATA, so data travels as I-DATA (64) and
-        // abandonment as I-FORWARD-TSN (194).
         const kinds = [_]u8{ 64, 64, 3, 4, 5, 7, 9, 10, 11, 14, 130, 194 };
         packet[12] = kinds[r.uintLessThan(usize, kinds.len)];
         const chunk_len = 4 + r.uintLessThan(u16, @intCast(len - 12 - 3));
         std.mem.writeInt(u16, packet[14..16], chunk_len, .big);
         if (packet[12] == 64 and len >= 32) {
-            // An I-DATA chunk for the fuzz channel's stream near the expected
-            // TSN and MID, carrying DCEP or user data.
             std.mem.writeInt(u32, packet[16..20], association.receiver.?.cumulative_tsn +% 1 +% r.uintLessThan(u32, 8), .big);
             std.mem.writeInt(u16, packet[20..22], 1, .big);
             std.mem.writeInt(u32, packet[24..28], r.uintLessThan(u32, 4), .big);
@@ -320,7 +309,6 @@ const setup = struct {
 }.run;
 
 test "connection survives allocation failures mid-stream" {
-    // The connection may fail after an allocation failure, but it must clean up.
     var prng = std.Random.DefaultPrng.init(10);
     for (0..40) |round| {
         var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 200 + round * 37 });
