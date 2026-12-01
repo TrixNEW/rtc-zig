@@ -54,7 +54,7 @@ run() {
 # ONLY=connect limits a run to the connection workloads.
 if [ "${ONLY:-}" != connect ]; then
     run "$trials" rtt 10000
-    for size in 64 256 512 1024 8192 65536; do run "$trials" throughput "$size" 5 reliable; done
+    for size in 64 256 512 1024 8192 65536 262144; do run "$trials" throughput "$size" 5 reliable; done
     for size in 64 256 1024; do run "$trials" throughput "$size" 5 unreliable; done
 fi
 # A fresh process per trial: cold single connection setup.
@@ -62,10 +62,14 @@ run 10 connect 1
 run "$trials" connect-serial 50
 for n in 10 50 100 250 500; do run "$trials" connect "$n"; done
 
-# rtc-zig only: setup across runtime shards on one port, and small-message
-# latency behind 256 KiB transfers.
-benches="rtc-bench|rtc-bench --crc32c"
+# rtc-zig only: setup across runtime shards on one port, small-message
+# latency behind 256 KiB transfers with and without message interleaving,
+# and messages crossing threads through Connection.
+benches="rtc-bench"
 for shards in 2 4 6; do run "$trials" connect 500 "$shards"; done
+run "$trials" connection-rtt 10000
+for size in 64 1024; do run "$trials" connection-throughput "$size" 5; done
+benches="rtc-bench|rtc-bench --no-interleaving"
 run "$trials" hol 2000
 
 echo "results: $out"

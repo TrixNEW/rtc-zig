@@ -8,13 +8,15 @@ import statistics
 import sys
 from collections import defaultdict
 
-IMPLEMENTATIONS = ["rtc-zig", "rtc-zig-crc32c", "rtc-zig-chacha20", "rtc-zig-chacha20-crc32c", "libdatachannel", "pion"]
+IMPLEMENTATIONS = ["rtc-zig", "rtc-zig-data", "rtc-zig-crc32c", "rtc-zig-chacha20", "rtc-zig-chacha20-crc32c", "libdatachannel", "pion"]
 COLUMNS = {
     "rtt": ["p50_us", "p99_us", "p999_us", "cpu_us_per_round_trip"],
     "throughput": ["messages_per_second", "mib_per_second", "delivery_rate", "cpu_us_per_message"],
     "connect": ["total_ms", "p50_ms", "p99_ms", "rss_per_connection_kib", "cpu_ms_per_connection"],
     "connect-serial": ["p50_ms", "p99_ms", "max_ms"],
-    "hol": ["p50_us", "p99_us", "max_us", "sent_mib_per_second"],
+    "hol": ["p50_us", "p99_us", "p999_us", "sent_mib_per_second"],
+    "connection-rtt": ["p50_us", "p99_us", "p999_us", "cpu_us_per_round_trip"],
+    "connection-throughput": ["messages_per_second", "mib_per_second", "would_block_waits", "cpu_us_per_message"],
 }
 
 runs = defaultdict(list)
