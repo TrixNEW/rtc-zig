@@ -361,8 +361,8 @@ test "connection survives allocation failures mid-stream" {
     }
 }
 
-// Coverage-guided targets: `zig build test --fuzz` explores them; a plain
-// test run only replays the corpus.
+// Coverage-guided targets: `zig build fuzz -Doptimize=ReleaseSafe --fuzz`
+// explores them; a plain test run only replays the corpus.
 
 test "coverage: STUN messages" {
     var sample: [256]u8 = undefined;

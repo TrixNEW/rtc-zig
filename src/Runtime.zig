@@ -1,27 +1,21 @@
 //! Drives many peers over one shared UDP socket on a single thread.
 //!
-//! Inbound datagrams are routed by remote address, or by the ICE username of
-//! a first STUN request. Timers sit in one heap, so idle peers cost nothing
-//! per iteration; only peers with new work are flushed.
+//! Inbound datagrams are routed by remote address, or by the ICE username or
+//! transaction ID of a STUN message. Timers sit in one heap and only peers
+//! with new work are flushed, so idle peers cost nothing per iteration.
 //!
-//! Address routing needs every remote address to belong to one peer. A server
-//! talking to many clients gets that for free. Peers that may share a remote
-//! address with another peer, such as several outbound connections to the
-//! same server, should use `dedicated_socket`. Peers that use TURN get one
-//! socket per allocation, since TURN identifies allocations by the client's
-//! address.
+//! Address routing needs every remote address to belong to one peer. Peers
+//! that may share a remote address with another, such as several outbound
+//! connections to one server, should use `dedicated_socket`. Each TURN
+//! allocation gets its own socket, since TURN identifies it by our address.
 //!
 //! Threading: a runtime and its peers belong to the thread that calls `poll`.
-//! Other threads reach them through `post`, which runs a task on that thread,
-//! and `wake`; nothing else is thread-safe.
+//! Other threads use `post` and `wake`, or a `Connection` from `attach`.
 //!
-//! For more cores on Linux, `initShards` sets up one runtime per thread on
-//! a single shared port. The kernel steers each STUN message to the shard
-//! named in it (our ufrag or transaction ID), and once a peer's path is
-//! verified it gets a socket connected to the remote, so the kernel delivers
-//! the rest of that peer's traffic straight to its own shard.
-//!
-//! Typical loop:
+//! `initShards` runs one runtime per thread on a shared port (Linux). The
+//! kernel steers each STUN message to the shard it names, and a peer whose
+//! path is verified gets a socket connected to the remote, so the rest of its
+//! traffic goes straight to its shard.
 //!
 //!     while (running) {
 //!         try runtime.poll(null);
