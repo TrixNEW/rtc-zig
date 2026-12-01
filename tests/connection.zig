@@ -26,6 +26,9 @@ const World = struct {
     }
 
     fn init(w: *World, options: rtc.Connection.Options) !void {
+        // Callers declare `undefined`, so the defaults are not applied otherwise.
+        w.stop = .init(false);
+        w.destroy_b = .init(false);
         w.threaded = .init(testing.allocator, .{});
         const io_ = w.io();
         var seed: [32]u8 = undefined;
@@ -92,7 +95,7 @@ fn waitOpen(c: *rtc.Connection, channel: rtc.Peer.Channel) !void {
     while (true) {
         const token = c.prepare();
         while (c.receive()) |event| switch (event) {
-            .channel_open => |open| if (@as(u32, @bitCast(open.channel)) == @as(u32, @bitCast(channel))) return,
+            .channel_open => |open| if (open.channel.index == channel.index and open.channel.generation == channel.generation) return,
             .closed => return error.Closed,
             else => {},
         };

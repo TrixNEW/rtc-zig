@@ -102,6 +102,10 @@ const Header = extern struct {
 
 const record_align = @sizeOf(Header);
 
+/// For records that name no channel. Never `undefined`: an undefined field
+/// lets the optimizer treat the whole header store as undefined.
+const no_channel: Peer.Channel = .{ .index = 0, .generation = 0 };
+
 fn recordSize(len: usize) usize {
     return std.mem.alignForward(usize, @sizeOf(Header) + len, record_align);
 }
@@ -143,7 +147,7 @@ const Ring = struct {
         if (size > r.room()) return null;
         if (r.tail >= r.head and r.bytes.len - r.tail < size) {
             const header: *Header = @ptrCast(@alignCast(r.bytes[r.tail..].ptr));
-            header.* = .{ .len = 0, .channel = undefined, .kind = .padding };
+            header.* = .{ .len = 0, .channel = no_channel, .kind = .padding };
             r.used += r.bytes.len - r.tail;
             r.tail = 0;
         }
@@ -572,7 +576,7 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
                 queued = true;
             },
             .connected => {
-                c.queue(.{ .len = 0, .channel = undefined, .kind = .connected }, "", "");
+                c.queue(.{ .len = 0, .channel = no_channel, .kind = .connected }, "", "");
                 queued = true;
                 return event;
             },
@@ -658,14 +662,14 @@ test "ring wraps records and never splits one" {
     const three = recordSize(2 * record_align);
     for (0..2) |_| {
         const r = ring.reserve(three).?;
-        @as(*Header, @ptrCast(r.ptr)).* = .{ .len = 2 * record_align, .channel = undefined, .kind = .message };
+        @as(*Header, @ptrCast(r.ptr)).* = .{ .len = 2 * record_align, .channel = no_channel, .kind = .message };
     }
     try std.testing.expect(ring.reserve(three) == null);
     try std.testing.expectEqual(@as(usize, 2 * record_align), ring.room());
     ring.consume(ring.peek(0).?.span);
     // Three slots free at the start, two at the end: the record pads to the start.
     const wrapped = ring.reserve(three).?;
-    @as(*Header, @ptrCast(wrapped.ptr)).* = .{ .len = 2 * record_align, .channel = undefined, .kind = .message };
+    @as(*Header, @ptrCast(wrapped.ptr)).* = .{ .len = 2 * record_align, .channel = no_channel, .kind = .message };
     try std.testing.expectEqual(@intFromPtr(ring.bytes.ptr), @intFromPtr(wrapped.ptr));
     try std.testing.expectEqual(@as(usize, 2), ring.countMessages());
     ring.consume(ring.peek(0).?.span);
