@@ -117,6 +117,9 @@ pub const Receiver = struct {
     assembling: ?Assembly = null,
 
     partials: std.AutoArrayHashMapUnmanaged(Partial.Key, Partial) = .empty,
+    /// A finished partial message's buffer, reused by the next so steady
+    /// traffic does not reallocate; not counted in `held`.
+    spare: std.ArrayList(u8) = .empty,
     /// Out-of-order I-DATA fragments held across all partial messages.
     pieces: usize = 0,
 
@@ -170,11 +173,17 @@ pub const Receiver = struct {
         r.assembly.deinit(r.allocator);
         for (r.partials.values()) |*partial| r.freePartial(partial);
         r.partials.deinit(r.allocator);
+        r.spare.deinit(r.allocator);
     }
 
     fn freePartial(r: *Receiver, partial: *Partial) void {
-        r.held -= partial.joined.capacity;
-        partial.joined.deinit(r.allocator);
+        r.held -= partial.joined.items.len;
+        if (r.spare.capacity == 0) {
+            r.spare = partial.joined;
+            r.spare.clearRetainingCapacity();
+        } else {
+            partial.joined.deinit(r.allocator);
+        }
         for (partial.later.items) |piece| {
             r.held -= piece.data.len;
             r.allocator.free(piece.data);
@@ -404,11 +413,11 @@ pub const Receiver = struct {
         return .accepted;
     }
 
-    /// Appends to a partial message, charging its buffer's whole capacity.
+    /// Appends to a partial message. Only the bytes count against the window,
+    /// so the buffer's spare capacity can add up to as much again in memory.
     fn join(r: *Receiver, partial: *Partial, bytes: []const u8) Allocator.Error!void {
-        const before_capacity = partial.joined.capacity;
         try partial.joined.appendSlice(r.allocator, bytes);
-        r.held += partial.joined.capacity - before_capacity;
+        r.held += bytes.len;
     }
 
     /// Adds an I-DATA fragment to its message, found by stream, U bit, and
@@ -416,7 +425,10 @@ pub const Receiver = struct {
     fn processFragment(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
         const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
         const entry = try r.partials.getOrPut(r.allocator, key);
-        if (!entry.found_existing) entry.value_ptr.* = .{};
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .joined = r.spare };
+            r.spare = .empty;
+        }
         const partial = entry.value_ptr;
 
         // Fragments must agree on where the message ends.
@@ -1043,7 +1055,7 @@ fn expectHeldMatches(r: *const Receiver) !void {
     if (r.assembling != null) total += r.assembly.items.len;
     var pieces: usize = 0;
     for (r.partials.values()) |partial| {
-        total += partial.joined.capacity;
+        total += partial.joined.items.len;
         for (partial.later.items) |piece| total += piece.data.len;
         pieces += partial.later.items.len;
     }
