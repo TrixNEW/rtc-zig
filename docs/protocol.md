@@ -12,8 +12,9 @@ section with ICE, DTLS 1.2, and SCTP. There is no RTP, SRTP, or media.
 | SDP (RFC 8866, 9429) | Offers and answers with candidates, `max-message-size`, `sctp-port`, legacy `DTLS/SCTP` and `a=sctpmap`, rejection of unsupported media sections | Renegotiation that changes DTLS roles |
 | DTLS (RFC 6347) | Mbed TLS 3.6.7, both roles, ECDHE-ECDSA and ECDHE-RSA with AES-GCM and ChaCha20-Poly1305, X25519, P-256 and P-384 key exchange, extended master secret, anti-replay, MTU-sized flights, retransmission on the caller's clock, close_notify | DTLS 1.3, HelloVerifyRequest cookies, renegotiation |
 | Fingerprints (RFC 8122) | SHA-1, SHA-224, SHA-256, SHA-384, SHA-512; the peer's leaf certificate must match one | |
-| SCTP (RFC 9260, 8261) | Native: simultaneous open, cookies with collision handling, SACK with gap blocks and duplicates, delayed acknowledgements, RTO estimation, fast retransmit and recovery, congestion and flow control, zero-window probing, fragmentation, heartbeats, graceful shutdown and abort, CRC32C, zero checksums over DTLS (RFC 9653) when the peer announces them | Multihoming, I-DATA (RFC 8260), restarts (a restart closes the association), adding streams |
-| PR-SCTP (RFC 3758) | FORWARD-TSN, retransmission-count and lifetime policies | |
+| SCTP (RFC 9260, 8261) | Native: simultaneous open, cookies with collision handling, SACK with gap blocks and duplicates, delayed acknowledgements, RTO estimation, fast retransmit and recovery, congestion and flow control, zero-window probing, fragmentation, heartbeats, graceful shutdown and abort, CRC32C, zero checksums over DTLS (RFC 9653) when the peer announces them | Multihoming, restarts (a restart closes the association), adding streams |
+| Interleaving (RFC 8260) | I-DATA and I-FORWARD-TSN, offered by default and used when the peer offers them too; streams take turns per chunk | Weighted fair queueing by DCEP priority (streams get equal turns) |
+| PR-SCTP (RFC 3758) | FORWARD-TSN or I-FORWARD-TSN, retransmission-count and lifetime policies | |
 | Stream reset (RFC 6525) | Outgoing reset requests and responses, deferred incoming resets, in-progress results | Incoming SSN reset requests (answered with Denied), SSN/TSN reset |
 | DCEP (RFC 8832) | OPEN and ACK, ordered delivery before the ACK, stream parity by DTLS role, negotiated channels, all channel types, empty messages (RFC 8831) | |
 
@@ -22,17 +23,18 @@ Pion and libdatachannel refuse handshakes without it.
 
 ## Interoperability
 
-`zig build interop` runs a scripted session against an echo peer, once with
-rtc-zig offering and once answering: in-band `ReliableDataChannel` and
+`zig build interop` runs a scripted session against an echo peer with
+rtc-zig offering and answering, each with and without offering message
+interleaving: in-band `ReliableDataChannel` and
 `UnreliableDataChannel` (unordered, `maxRetransmits` 0), text and binary
 messages from 0 to 65 536 bytes compared byte for byte, a channel closed by
 stream reset, and a graceful SCTP and DTLS shutdown. Tested peers:
 
-| Peer | Version | Result |
-| --- | --- | --- |
-| Pion | webrtc v4.2.26 | Pass, both roles |
-| libdatachannel | v0.24.5, unpatched, Mbed TLS 3.6.7 | Pass, both roles |
-| Chromium (libwebrtc, dcsctp) | Chrome for Testing 159.0.8154.6, headless | Pass, both roles |
+| Peer | Version | Interleaving | Result |
+| --- | --- | --- | --- |
+| Pion | webrtc v4.2.26, sctp v1.12.0 | Negotiated (Pion offers it by default) | Pass, both roles, both modes |
+| libdatachannel | v0.24.5, unpatched, Mbed TLS 3.6.7 | Not offered by the peer | Pass, both roles |
+| Chromium (libwebrtc, dcsctp) | Chrome for Testing 159.0.8154.6, headless | Only with the `WebRTC-DataChannelMessageInterleaving` field trial (`peer.mjs -interleaving`) | Pass, both roles, both modes |
 
 Vanilla Minecraft Bedrock clients have not been tested. Their transport is
 libwebrtc, so Chromium is the closest available proxy, but NetherNet signaling
@@ -68,24 +70,35 @@ and Bedrock's own configuration were not exercised.
   or cross-thread forwarding on the data path.
 - **Threads.** A runtime and its peers belong to the thread that polls it.
   Other threads use `Runtime.post`, a lock-free queue of caller-owned tasks
-  that run on the runtime's thread, with one wakeup per burst.
+  that run on the runtime's thread, with one wakeup per burst, or a
+  `Connection` from `Runtime.attach`: two bounded per-peer queues under one
+  lock, so sends fail at once with `WouldBlock` when full, receiving pauses
+  the peer when the application falls behind, and a futex wakes waiters.
+  Protocol state never leaves the runtime's thread.
 - **Linux I/O.** Sockets are non-blocking and driven by `epoll`, `recvmmsg`,
   and `sendmmsg`, with an eventfd for wakeups. Windows uses Winsock with
   `WSAPoll`; other POSIX systems use std.Io.
 
 ## Limitations
 
-- Messages larger than one packet occupy the association until fully sent,
-  since there is no I-DATA; RFC 8831 suggests keeping messages under 16 KiB
-  for that reason. A 64-byte message waits about 5 ms behind 256 KiB ones
-  (`hol` benchmark).
+- Message interleaving needs the peer to offer I-DATA. Pion does by
+  default; libdatachannel and Chromium (without its field trial) do not, so
+  with them a message larger than one packet still holds the association
+  until fully sent. Vanilla Bedrock clients run libwebrtc and are expected
+  to behave like Chromium, but that is untested. Interleaving never reorders
+  messages on one stream, and does not remove queueing behind data already
+  in flight: on loopback both modes show about 3 ms behind a busy 256 KiB
+  stream, while on a 20 Mbit/s, 20 ms link with a 40-packet queue a ping's
+  p50 drops from 188 ms to 27 ms (`hol` benchmark).
 - ICE-lite agents never check, so an authenticated request is all that
   validates an address. `Runtime` refuses ICE-lite peers on the shared socket,
   and a lite agent keeps its first selected path, moving only once after an
   ICE restart. A remote that can renegotiate can still point its own
   session's traffic at another address once per restart, so use ICE-lite
   only with trusted signaling.
-- Mbed TLS allocates through libc, outside the allocator given to `Peer`.
+- Mbed TLS allocates through libc, outside the allocator given to `Peer`,
+  as it takes no allocator context; `rtc.dtls.nativeAllocatedBytes()` reports
+  what it holds.
 - Shards need Linux; elsewhere, run one runtime per port. Each sharded peer
   holds one extra file descriptor for its connected socket. A sharded peer
   that answers with `answer_role = .server` may wait for one DTLS
