@@ -8,6 +8,8 @@
 //!     bench [flags] connect <connections> [shards]
 //!     bench [flags] connect-serial <connections>
 //!     bench [flags] soak <seconds> <connections>
+//!     bench [flags] connection-rtt <round trips>
+//!     bench [flags] connection-throughput <message size> <seconds>
 //!
 //! With `shards` (Linux), the answering side runs that many runtimes on one
 //! port, each on its own thread, and the offering side that many runtimes too.
@@ -133,6 +135,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, workload, "soak")) {
         if (args.len < 4) return error.Usage;
         try soak(gpa, io, &certificate, try std.fmt.parseInt(u64, args[2], 10), try std.fmt.parseInt(usize, args[3], 10));
+    } else if (std.mem.eql(u8, workload, "connection-rtt")) {
+        try connectionRtt(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
+    } else if (std.mem.eql(u8, workload, "connection-throughput")) {
+        if (args.len < 4) return error.Usage;
+        try connectionThroughput(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10), try std.fmt.parseInt(u64, args[3], 10));
     } else if (std.mem.eql(u8, workload, "churn")) {
         try churn(gpa, io, &certificate, try std.fmt.parseInt(usize, args[2], 10));
     } else return error.Usage;
@@ -1015,4 +1022,202 @@ fn soak(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, seconds: 
             });
         }
     }
+}
+
+/// Polls a runtime on a thread of its own. Its attached peers deliver to
+/// their connections, so the events left here need no handling.
+const Driver = struct {
+    runtime: *rtc.Runtime,
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+
+    fn start(d: *Driver) !void {
+        d.thread = try std.Thread.spawn(.{}, run, .{d});
+    }
+
+    fn finish(d: *Driver) void {
+        d.stop.store(true, .release);
+        d.thread.join();
+    }
+
+    fn run(d: *Driver) void {
+        while (!d.stop.load(.acquire)) {
+            d.runtime.poll(5 * ms) catch return;
+            while (d.runtime.pollEvent()) |_| {}
+        }
+    }
+};
+
+/// Sends `data` from an application thread, sleeping on the connection
+/// while its queue is full. Returns how often it had to wait.
+fn sendBlocking(c: *rtc.Connection, channel: rtc.Peer.Channel, data: []const u8) !u64 {
+    var waits: u64 = 0;
+    while (true) {
+        const token = c.prepare();
+        c.send(channel, data, true) catch |err| switch (err) {
+            error.WouldBlock => {
+                waits += 1;
+                try c.wait(token, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } });
+                continue;
+            },
+            else => return err,
+        };
+        return waits;
+    }
+}
+
+/// Echoes every message back from an application thread.
+const ConnectionEcho = struct {
+    c: *rtc.Connection,
+    stop: std.atomic.Value(bool) = .init(false),
+
+    fn run(e: *ConnectionEcho) void {
+        var copy: [64 * 1024]u8 = undefined;
+        while (!e.stop.load(.acquire)) {
+            const token = e.c.prepare();
+            while (e.c.receive()) |event| switch (event) {
+                .message => |m| {
+                    const len = @min(m.data.len, copy.len);
+                    @memcpy(copy[0..len], m.data[0..len]);
+                    _ = sendBlocking(e.c, m.channel, copy[0..len]) catch return;
+                },
+                .closed => return,
+                else => {},
+            };
+            e.c.wait(token, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch return;
+        }
+    }
+};
+
+/// 64-byte round trips between application threads through `Connection`:
+/// each hop crosses from an application thread to a runtime thread and back.
+fn connectionRtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usize) !void {
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+    _ = try establish(gpa, &a, &b, certificate, 1);
+    const ca = try a.runtime.attach(a.peers.items[0], .{});
+    defer ca.release();
+    const cb = try b.runtime.attach(b.peers.items[0], .{});
+    defer cb.release();
+
+    var drivers: [2]Driver = .{ .{ .runtime = &a.runtime }, .{ .runtime = &b.runtime } };
+    for (&drivers) |*d| try d.start();
+    defer for (&drivers) |*d| d.finish();
+    var echo: ConnectionEcho = .{ .c = cb };
+    const echo_thread = try std.Thread.spawn(.{}, ConnectionEcho.run, .{&echo});
+    defer {
+        echo.stop.store(true, .release);
+        echo_thread.join();
+    }
+
+    const channel = a.channels.items[0][0];
+    const samples = try gpa.alloc(u64, count);
+    defer gpa.free(samples);
+    var message: [64]u8 = @splat(0);
+    const cpu_start = process.cpuTime();
+    for (0..count + 200) |i| {
+        std.mem.writeInt(u64, message[0..8], i, .little);
+        const sent = a.runtime.now();
+        _ = try sendBlocking(ca, channel, &message);
+        wait: while (true) {
+            const token = ca.prepare();
+            while (ca.receive()) |event| {
+                if (event == .message and std.mem.readInt(u64, event.message.data[0..8], .little) == i) break :wait;
+            }
+            try ca.wait(token, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+        }
+        if (i >= 200) samples[i - 200] = a.runtime.now() - sent;
+    }
+    const cpu = process.cpuTime() - cpu_start;
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    try report("connection-rtt", .{
+        .count = count,
+        .p50_us = percentile(samples, 50),
+        .p95_us = percentile(samples, 95),
+        .p99_us = percentile(samples, 99),
+        .p999_us = percentile(samples, 99.9),
+        .cpu_us_per_round_trip = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(count)),
+    });
+}
+
+/// One application thread sends sequenced messages through `Connection`
+/// for `seconds`, blocking on backpressure; another receives and checks them.
+fn connectionThroughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, size: usize, seconds: u64) !void {
+    if (size < 8) return error.Usage;
+    var a: Side = undefined;
+    var b: Side = undefined;
+    try initSides(gpa, io, &a, &b);
+    defer deinitSides(gpa, &a, &b);
+    _ = try establish(gpa, &a, &b, certificate, 1);
+    const ca = try a.runtime.attach(a.peers.items[0], .{});
+    defer ca.release();
+    const cb = try b.runtime.attach(b.peers.items[0], .{});
+    defer cb.release();
+
+    var drivers: [2]Driver = .{ .{ .runtime = &a.runtime }, .{ .runtime = &b.runtime } };
+    for (&drivers) |*d| try d.start();
+    defer for (&drivers) |*d| d.finish();
+
+    const Receiver = struct {
+        c: *rtc.Connection,
+        size: usize,
+        now: *rtc.Runtime,
+        stop: std.atomic.Value(bool) = .init(false),
+        received: std.atomic.Value(u64) = .init(0),
+        out_of_order: u64 = 0,
+        first_at: u64 = 0,
+        last_at: u64 = 0,
+
+        fn run(r: *@This()) void {
+            while (!r.stop.load(.acquire)) {
+                const token = r.c.prepare();
+                while (r.c.receive()) |event| {
+                    if (event != .message or event.message.data.len != r.size) continue;
+                    const seq = r.received.load(.monotonic);
+                    if (std.mem.readInt(u64, event.message.data[0..8], .little) != seq) r.out_of_order += 1;
+                    r.received.store(seq + 1, .release);
+                    r.last_at = r.now.now();
+                    if (r.first_at == 0) r.first_at = r.last_at;
+                }
+                r.c.wait(token, .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } }) catch return;
+            }
+        }
+    };
+    var receiver: Receiver = .{ .c = cb, .size = size, .now = &b.runtime };
+    const receiver_thread = try std.Thread.spawn(.{}, Receiver.run, .{&receiver});
+
+    const channel = a.channels.items[0][0];
+    const message = try gpa.alloc(u8, size);
+    defer gpa.free(message);
+    @memset(message, 0x5a);
+    const cpu_start = process.cpuTime();
+    const start = a.runtime.now();
+    var sent: u64 = 0;
+    var waits: u64 = 0;
+    while (a.runtime.now() - start < seconds * s) : (sent += 1) {
+        std.mem.writeInt(u64, message[0..8], sent, .little);
+        waits += try sendBlocking(ca, channel, message);
+    }
+    // Wait for everything accepted to arrive, then stop counting.
+    const drain_until = a.runtime.now() + 5 * s;
+    while (a.runtime.now() < drain_until and receiver.received.load(.acquire) < sent) try Io.sleep(io, .fromMilliseconds(10), .awake);
+    receiver.stop.store(true, .release);
+    receiver_thread.join();
+    const cpu = process.cpuTime() - cpu_start;
+
+    const received = receiver.received.load(.acquire);
+    const elapsed = @as(f64, @floatFromInt(@max(receiver.last_at - receiver.first_at, 1))) / s;
+    try report("connection-throughput", .{
+        .size = size,
+        .sent = sent,
+        .received = received,
+        .out_of_order = receiver.out_of_order,
+        .abandoned = ca.stats().abandoned,
+        .messages_per_second = @as(f64, @floatFromInt(received)) / elapsed,
+        .mib_per_second = @as(f64, @floatFromInt(received * size)) / elapsed / (1024 * 1024),
+        .would_block_waits = waits,
+        .cpu_us_per_message = @as(f64, @floatFromInt(cpu)) / 1000.0 / @as(f64, @floatFromInt(@max(received, 1))),
+    });
 }
