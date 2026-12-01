@@ -15,7 +15,8 @@
 //!   receive queue. When the next message does not fit, it stays in SCTP,
 //!   counting against the receive window, until `receive` makes room.
 //!   `pauseReceive` stops new messages entirely; what is queued stays
-//!   readable. `closed` is returned last, after everything queued.
+//!   readable. Once the peer ends, everything it received is delivered
+//!   even while paused, and `closed` is returned last.
 //!
 //! Waiting: `prepare` takes a token, then the caller checks for work
 //! (`receive`, or a `send` that would block), and `wait` sleeps until
@@ -102,8 +103,7 @@ const Header = extern struct {
 
 const record_align = @sizeOf(Header);
 
-/// For records that name no channel. Never `undefined`: an undefined field
-/// lets the optimizer treat the whole header store as undefined.
+/// For records that name no channel.
 const no_channel: Peer.Channel = .{ .index = 0, .generation = 0 };
 
 fn recordSize(len: usize) usize {
