@@ -189,6 +189,7 @@ early: ?*Early = null,
 /// Set when the peer ends; reported by `pollEvent` after everything else.
 close_reason: ?CloseReason = null,
 close_reported: bool = false,
+close_cursor: usize = 0,
 receive_paused: bool = false,
 connect_deadline: ?u64 = null,
 close_deadline: ?u64 = null,
@@ -665,7 +666,10 @@ pub fn pollEventWithin(p: *Peer, limit: usize) ?Event {
 fn pollClose(p: *Peer) ?Event {
     const reason = p.close_reason orelse return null;
     if (p.close_reported) return null;
-    for (p.channels.items, 0..) |*slot, i| {
+    while (p.close_cursor < p.channels.items.len) {
+        const i = p.close_cursor;
+        p.close_cursor += 1;
+        const slot = &p.channels.items[i];
         if (!slot.used or (slot.state != .open and slot.state != .closing)) continue;
         slot.state = .closed;
         return .{ .channel_closed = p.handleOf(@intCast(i)) };
