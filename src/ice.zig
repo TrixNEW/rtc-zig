@@ -1,9 +1,8 @@
 //! Sans-I/O ICE agent (RFC 8445) for a single data stream with one component,
 //! including ICE-lite, trickle (RFC 8838), and consent freshness (RFC 7675).
 //!
-//! Local candidates are grouped by base. A base is one local socket, so all
-//! host candidates advertised on that socket share it; replies are matched by
-//! (base, remote address) rather than by the exact local IP they arrived on.
+//! Candidates are grouped by base, one per local socket; replies match by base
+//! and remote address, not by the local IP they arrived on.
 
 const std = @import("std");
 const net = @import("net.zig");
@@ -469,12 +468,7 @@ pub const Agent = struct {
         return .{ .socket = base.socket, .remote = a.remote.items[p.remote].address, .relay = base.relay };
     }
 
-    /// Whether `from` is a verified return path: one of our own checks to it got
-    /// an authenticated answer. An inbound request alone proves nothing about
-    /// its source address, so it cannot unlock DTLS or claim a shared-socket
-    /// route; otherwise a peer that knows its own credentials could spoof
-    /// another client's address. ICE-lite agents never check, so for them an
-    /// authenticated request is all there is.
+    /// Whether a pair with `from` exists, verified or not.
     pub fn hasPair(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
         const base = a.baseIndex(socket, relay) orelse return false;
         for (a.pairs.items) |p| {
@@ -483,6 +477,10 @@ pub const Agent = struct {
         return false;
     }
 
+    /// Whether one of our own checks to `from` got an authenticated answer.
+    /// A request proves nothing about its source address, so only this may
+    /// unlock DTLS or claim a shared-socket route. ICE-lite agents never
+    /// check, so for them an authenticated request is all there is.
     pub fn isVerified(a: *const Agent, socket: net.Socket, relay: ?*turn.Client, from: IpAddress) bool {
         // Nearly every datagram arrives on the selected pair.
         if (a.selected) |index| {
@@ -620,10 +618,8 @@ pub const Agent = struct {
         const pair = &a.pairs.items[index];
 
         if (a.config.lite) {
-            // A lite agent never checks, so an authenticated request is all that
-            // validates a pair. The remote chooses what it sends, including the
-            // source address, so the first selection is final: later requests
-            // cannot steer our traffic at some other address.
+            // A lite agent never checks, so the first authenticated request
+            // picks the path for good; later ones cannot redirect our traffic.
             pair.state = .succeeded;
             if (a.selected == null or (a.lite_reselect and m.use_candidate)) {
                 a.lite_reselect = false;
@@ -752,9 +748,8 @@ pub const Agent = struct {
 
         if (m.class == .failure) {
             if (m.error_code == 487) {
-                // Switch away from the role this check claimed, not the current
-                // one, or a second 487 for the same conflict switches back
-                // (RFC 8445 section 7.2.5.1).
+                // Leave the role this check claimed, not the current one, or a
+                // second 487 for the same conflict flips back (RFC 8445 section 7.2.5.1).
                 if (a.role == pair.role) a.setRole(if (pair.role == .controlling) .controlled else .controlling);
                 pair.state = .waiting;
                 pair.attempts = 0;

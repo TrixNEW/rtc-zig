@@ -299,8 +299,8 @@ pub const Client = struct {
     /// Queues a control datagram for `peer` through the allocation.
     pub fn sendTo(c: *Client, now: u64, peer: IpAddress, data: []const u8, outbox: *net.Outbox) !void {
         if (c.state != .allocated) return;
-        // Permissions are installed lazily; the first few checks may be dropped
-        // by the server until they are installed; ICE retransmits them.
+        // Permissions are installed lazily, so the server may drop the first
+        // few checks; ICE retransmits them.
         _ = try c.permissionFor(now, peer, outbox);
         const space = try outbox.reserve(c.allocator, data.len + headroomFor(peer) + 4);
         @memcpy(space[c.headroom(peer)..][0..data.len], data);
