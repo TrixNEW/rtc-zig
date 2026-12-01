@@ -18,6 +18,10 @@ const max_duplicates = 16;
 /// I-DATA messages under reassembly at once. A sender has one in progress
 /// per stream and direction; loss can leave a few more open.
 const partial_limit = 256;
+/// Out-of-order fragments held for one I-DATA message. More are dropped
+/// unacknowledged and come back once the gap before them fills; the cap
+/// keeps each insertion cheap.
+const pieces_per_partial = 256;
 /// Roughly what an undelivered message costs beyond its payload: its ready
 /// entry and the association's event slot.
 pub const message_overhead = 64;
@@ -171,7 +175,7 @@ pub const Receiver = struct {
     }
 
     fn freePartial(r: *Receiver, partial: *Partial) void {
-        r.held -= partial.joined.items.len;
+        r.held -= partial.joined.capacity;
         partial.joined.deinit(r.allocator);
         for (partial.later.items) |piece| {
             r.held -= piece.data.len;
@@ -195,7 +199,8 @@ pub const Receiver = struct {
     /// Bytes charged against the window. Undelivered messages cost a fixed
     /// overhead each, so tiny messages cannot pile up by the million.
     fn used(r: *const Receiver) usize {
-        return r.held + r.ready_bytes.items.len + r.ready.items.len * message_overhead;
+        const entries = r.ready.items.len + r.partials.count() + r.pieces;
+        return r.held + r.ready_bytes.items.len + entries * message_overhead;
     }
 
     /// Advertised receive window.
@@ -350,9 +355,13 @@ pub const Receiver = struct {
         }
         if (data.flags.begin and data.flags.end) return true;
         if (r.interleaving) {
+            // The next TSN always gets in, as the window check above already
+            // bounds it by bytes; otherwise a stalled sender could never finish.
+            if (data.tsn == r.cumulative_tsn +% 1) return true;
             const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
             const partial = r.partials.getPtr(key) orelse return r.partials.count() < partial_limit and r.pieces < limit;
-            return data.fsn == partial.next_fsn or r.pieces < limit;
+            if (data.fsn == partial.next_fsn) return true;
+            return r.pieces < limit and partial.later.items.len < pieces_per_partial;
         }
         if (r.assembling) |a| {
             if (data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream) return true;
@@ -397,6 +406,13 @@ pub const Receiver = struct {
         return .accepted;
     }
 
+    /// Appends to a partial message, charging its buffer's whole capacity.
+    fn join(r: *Receiver, partial: *Partial, bytes: []const u8) Allocator.Error!void {
+        const before_capacity = partial.joined.capacity;
+        try partial.joined.appendSlice(r.allocator, bytes);
+        r.held += partial.joined.capacity - before_capacity;
+    }
+
     /// Adds an I-DATA fragment to its message, found by stream, U bit, and
     /// MID rather than by TSN (RFC 8260 section 2.2.3).
     fn processFragment(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
@@ -412,25 +428,31 @@ pub const Receiver = struct {
             if (partial.later.items.len > 0 and partial.later.items[partial.later.items.len - 1].fsn > data.fsn) return .invalid;
             partial.end_fsn = data.fsn;
         } else if (partial.end_fsn) |end| if (data.fsn >= end) return .invalid;
-        if (data.flags.begin) partial.ppid = data.ppid;
 
         if (data.fsn < partial.next_fsn) return .accepted;
         if (data.fsn == partial.next_fsn) {
-            try partial.joined.appendSlice(r.allocator, data.payload);
-            r.held += data.payload.len;
+            if (data.flags.begin) partial.ppid = data.ppid;
+            try r.join(partial, data.payload);
             partial.next_fsn += 1;
-            while (partial.later.items.len > 0 and partial.later.items[0].fsn == partial.next_fsn) {
-                const piece = partial.later.items[0];
-                // The bytes stay held, moving from the piece into `joined`.
-                try partial.joined.appendSlice(r.allocator, piece.data);
-                _ = partial.later.orderedRemove(0);
-                r.allocator.free(piece.data);
-                r.pieces -= 1;
+            var run: usize = 0;
+            defer {
+                for (partial.later.items[0..run]) |piece| {
+                    r.held -= piece.data.len;
+                    r.allocator.free(piece.data);
+                }
+                partial.later.replaceRangeAssumeCapacity(0, run, &.{});
+                r.pieces -= run;
+            }
+            while (run < partial.later.items.len and partial.later.items[run].fsn == partial.next_fsn) : (run += 1) {
+                try r.join(partial, partial.later.items[run].data);
                 partial.next_fsn += 1;
             }
         } else {
-            var index: usize = 0;
-            while (index < partial.later.items.len and partial.later.items[index].fsn < data.fsn) index += 1;
+            const index = std.sort.lowerBound(Partial.Piece, partial.later.items, data.fsn, struct {
+                fn order(fsn: u32, piece: Partial.Piece) std.math.Order {
+                    return std.math.order(fsn, piece.fsn);
+                }
+            }.order);
             if (index < partial.later.items.len and partial.later.items[index].fsn == data.fsn) return .accepted;
             const copy = try r.allocator.dupe(u8, data.payload);
             errdefer r.allocator.free(copy);
@@ -1023,7 +1045,7 @@ fn expectHeldMatches(r: *const Receiver) !void {
     if (r.assembling != null) total += r.assembly.items.len;
     var pieces: usize = 0;
     for (r.partials.values()) |partial| {
-        total += partial.joined.items.len;
+        total += partial.joined.capacity;
         for (partial.later.items) |piece| total += piece.data.len;
         pieces += partial.later.items.len;
     }

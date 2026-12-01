@@ -776,3 +776,31 @@ test "I-DATA fragments arriving out of order reassemble" {
     try testing.expectEqualStrings("abc", sim.b.received.items[0].data);
     try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.held);
 }
+
+test "I-DATA completes large messages started on many streams at once" {
+    var sim: Sim = undefined;
+    sim.init(29, .{ .loss = 5, .delay_ms = 10, .jitter_ms = 10 }, interleaved);
+    defer sim.deinit();
+    try sim.connect();
+    const streams = [_]u16{ 1, 3, 5, 7, 9, 11, 13, 15 };
+    const large = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(large);
+    var sent: usize = 0;
+    var round: usize = 0;
+    const deadline = sim.now + 600_000 * ms;
+    // Together far more than the receiver's 1 MiB buffer.
+    while (sim.b.received.items.len < 2 * streams.len) : (round += 1) {
+        if (sim.now >= deadline) return error.TestTimeout;
+        while (sent < 2 * streams.len) {
+            @memset(large, @truncate(sent));
+            sim.a.association.send(streams[sent % streams.len], 53, large, .{}) catch break;
+            sent += 1;
+        }
+        if (!try sim.step()) break;
+    }
+    for (sim.b.received.items) |r| {
+        try testing.expectEqual(@as(usize, 256 * 1024), r.data.len);
+        try testing.expect(std.mem.allEqual(u8, r.data, r.data[0]));
+    }
+    try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.partials.count());
+}

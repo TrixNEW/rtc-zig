@@ -586,9 +586,11 @@ fn handleCookieAck(a: *Association) void {
 fn handleSack(a: *Association, c: chunk.Chunk) void {
     const sender = if (a.sender) |*sender| sender else return;
     const sack = chunk.Sack.parse(c) catch return a.protocolError();
+    // A stale SACK, delayed behind newer ones, says nothing about the peer now.
+    const fresh = !before(sack.cumulative_tsn, sender.cumulative_ack);
     const progressed = sender.onSack(a.now, &sack) catch return a.protocolError();
     if (progressed) a.error_count = 0;
-    a.sack_since_t3 = true;
+    if (fresh) a.sack_since_t3 = true;
     a.afterAck();
 }
 
@@ -605,9 +607,13 @@ fn afterAck(a: *Association) void {
 }
 
 fn handleForwardTsn(a: *Association, c: chunk.Chunk) Allocator.Error!void {
-    if (!a.isEstablished() or !a.forward_tsn) return;
-    // FORWARD-TSN goes with DATA and I-FORWARD-TSN with I-DATA (RFC 8260 section 2.3.1).
-    if ((c.type == .iforward_tsn) != a.interleaving) return a.protocolError();
+    if (!a.isEstablished()) return;
+    // I-FORWARD-TSN, when negotiated, replaces FORWARD-TSN; the other kind is
+    // a violation (RFC 8260 section 2.3.1).
+    const iforward = a.interleaving and a.forward_tsn;
+    if (c.type == .iforward_tsn and !iforward) return a.protocolError();
+    if (c.type == .forward_tsn and iforward) return a.protocolError();
+    if (!a.forward_tsn) return;
     const f = chunk.ForwardTsn.parse(c) catch return a.protocolError();
     try a.receiver.?.forward(&f);
     a.queueDeliveries();

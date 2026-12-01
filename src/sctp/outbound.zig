@@ -40,6 +40,8 @@ const Message = struct {
     /// Bytes already cut into chunks.
     sent: u32 = 0,
     next_fsn: u32 = 0,
+    /// Counted in `Sender.fragmented_bytes` until freed.
+    fragmented: bool = false,
     /// Chunks still in the retransmission queue.
     chunks: u32 = 0,
     abandoned: bool = false,
@@ -108,6 +110,10 @@ pub const Sender = struct {
     interleaving: bool = false,
     /// Without I-DATA, the one stream whose current message is being cut.
     busy: ?u16 = null,
+    /// The peer's receive buffer, from its INIT.
+    peer_buffer: usize,
+    /// Size of the multi-chunk messages started and not yet fully acknowledged.
+    fragmented_bytes: usize = 0,
     /// Bytes held for sending or retransmission, bounded by `limit`.
     held: usize = 0,
     limit: usize,
@@ -130,6 +136,7 @@ pub const Sender = struct {
             .ssthresh = peer_rwnd,
             .peer_rwnd = peer_rwnd,
             .advertised_rwnd = peer_rwnd,
+            .peer_buffer = peer_rwnd,
             .limit = limit,
             .rto = @as(u64, timing.rto_initial_ms) * ms,
         };
@@ -157,6 +164,7 @@ pub const Sender = struct {
     /// A message and its payload share one allocation.
     fn destroy(s: *Sender, m: *Message) void {
         if (m.expires_at != null) s.expiring -= 1;
+        if (m.fragmented) s.fragmented_bytes -= m.data.len;
         const block: [*]align(@alignOf(Message)) u8 = @ptrCast(m);
         s.allocator.free(block[0 .. @sizeOf(Message) + m.data.len]);
     }
@@ -221,6 +229,24 @@ pub const Sender = struct {
         return false;
     }
 
+    /// Like `hasUnsent`, but leaves out messages waiting for `mayStart`.
+    fn hasSendable(s: *const Sender) bool {
+        for (s.streams.values()) |st| {
+            if (st.current != null) return true;
+            if (st.queue.front()) |m| if (s.mayStart(m)) return true;
+        }
+        return false;
+    }
+
+    /// With I-DATA, the receiver holds every started message's fragments
+    /// until it completes, and only ever takes the next TSN past a full
+    /// window. Messages that span chunks start only while all of them
+    /// together fit the peer's buffer, or reassembly could stall for good.
+    fn mayStart(s: *const Sender, m: *const Message) bool {
+        if (!s.interleaving or s.fragmented_bytes == 0 or m.data.len <= s.maxChunkPayload()) return true;
+        return s.fragmented_bytes + m.data.len <= s.peer_buffer;
+    }
+
     /// Restarts the stream's sequence numbers after a reset (RFC 6525; RFC 8260 section 2.3.2).
     pub fn resetStream(s: *Sender, id: u16) void {
         if (s.streams.getPtr(id)) |st| {
@@ -251,13 +277,19 @@ pub const Sender = struct {
             s.round_robin += 1;
             if (st.current) |m| return .{ m, index };
             while (st.queue.front()) |m| {
-                _ = st.queue.popFront();
                 if (m.expires_at) |at| {
                     if (now >= at and s.partial_reliability) {
+                        _ = st.queue.popFront();
                         s.dropUnsent(m);
                         s.destroy(m);
                         continue;
                     }
+                }
+                if (!s.mayStart(m)) break;
+                _ = st.queue.popFront();
+                if (m.data.len > s.maxChunkPayload()) {
+                    m.fragmented = true;
+                    s.fragmented_bytes += m.data.len;
                 }
                 if (m.options.unordered) {
                     // DATA carries no sequence number for unordered messages.
@@ -552,10 +584,18 @@ pub const Sender = struct {
         s.rto = std.math.clamp(rto, @as(u64, s.timing.rto_min_ms) * ms, @as(u64, s.timing.rto_max_ms) * ms);
     }
 
-    /// The receiver's window cannot take a full chunk, so what is in flight
-    /// is a window probe rather than a sign of loss.
+    /// The receiver's window cannot take a full chunk and a single chunk is
+    /// outstanding: a window probe, whose loss says nothing about the path.
     pub fn probingZeroWindow(s: *const Sender) bool {
-        return s.advertised_rwnd < s.maxChunkPayload();
+        if (s.advertised_rwnd >= s.maxChunkPayload()) return false;
+        var unacknowledged: usize = 0;
+        var i: usize = 0;
+        while (i < s.outstanding.len) : (i += 1) {
+            const state = s.outstanding.atPtr(i).state;
+            if (state == .in_flight or state == .retransmit) unacknowledged += 1;
+            if (unacknowledged > 1) return false;
+        }
+        return true;
     }
 
     /// T3-rtx expiry (RFC 9260 section 6.3.3).
@@ -563,11 +603,8 @@ pub const Sender = struct {
         s.t3_at = null;
         if (s.outstanding.len == 0) return;
         s.rto = @min(s.rto * 2, @as(u64, s.timing.rto_max_ms) * ms);
-        // Window probes do not affect cwnd (RFC 9260 section 6.1, rule A).
-        if (!s.probingZeroWindow()) {
-            s.ssthresh = @max(s.cwnd / 2, 4 * s.mtu);
-            s.cwnd = s.mtu;
-        }
+        s.ssthresh = @max(s.cwnd / 2, 4 * s.mtu);
+        s.cwnd = s.mtu;
         s.partial_bytes_acked = 0;
         s.fast_recovery_exit = null;
         s.rtt_tsn = null;
@@ -704,6 +741,6 @@ pub const Sender = struct {
         if (s.forward_tsn_needed or s.fast_retransmit_pending) return true;
         const window_open = s.flight_size == 0 or (s.flight_size < s.cwnd and s.peer_rwnd > 0);
         if (!window_open) return false;
-        return s.hasRetransmissions() or s.hasUnsent();
+        return s.hasRetransmissions() or s.hasSendable();
     }
 };
