@@ -46,7 +46,7 @@ run() {
     uname -srm
     nproc
     grep -m1 'model name' /proc/cpuinfo || true
-    git rev-parse HEAD
+    git rev-parse HEAD 2>/dev/null || echo "commit unknown"
     "$zig" version
     go version
 } > "$out.env"
