@@ -236,6 +236,11 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
     errdefer inbound.deinit(allocator);
     const channels = try allocator.alloc(u32, peer.config.max_channels);
     @memset(channels, 0);
+    // Channels already open were reported through `Runtime.pollEvent`; they
+    // can be used at once.
+    for (peer.channels.items, 0..) |slot, i| {
+        if (slot.used and slot.state == .open) channels[i] = @as(u32, slot.generation) << 1 | 1;
+    }
     c.* = .{
         .allocator = allocator,
         .io = io,
@@ -245,6 +250,7 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
         .channels = channels,
         .handle = handle,
         .max_outgoing = peer.config.sctp.send_buffer,
+        .remote_max_message = peer.remoteMaxMessageSize() orelse 0,
     };
     return c;
 }
