@@ -18,6 +18,9 @@ const max_duplicates = 16;
 /// I-DATA messages under reassembly at once. A sender has one in progress
 /// per stream and direction; loss can leave a few more open.
 const partial_limit = 256;
+/// Hard cap on partial messages, for those the next TSN starts. A sender
+/// limited by our window has far fewer; more ends the association.
+const max_partials = 1024;
 /// Out-of-order fragments held for one I-DATA message. More are dropped
 /// unacknowledged and come back once the gap before them fills; the cap
 /// keeps each insertion cheap.
@@ -25,6 +28,8 @@ const pieces_per_partial = 256;
 /// Roughly what an undelivered message costs beyond its payload: its ready
 /// entry and the association's event slot.
 pub const message_overhead = 64;
+/// A partial I-DATA message's map entry, buffer, and allocator overhead.
+const partial_overhead = 192;
 
 const Range = struct { start: u32, end: u32 };
 
@@ -86,6 +91,8 @@ pub const Receiver = struct {
     allocator: Allocator,
     /// I-DATA was negotiated: messages carry 32-bit MIDs and FSNs.
     interleaving: bool,
+    /// Streams the peer may use; FORWARD-TSN entries beyond are ignored.
+    stream_limit: u16 = std.math.maxInt(u16),
     cumulative_tsn: u32,
     ranges: std.ArrayList(Range) = .empty,
     duplicates: [max_duplicates]u32 = undefined,
@@ -206,8 +213,8 @@ pub const Receiver = struct {
     /// Bytes charged against the window. Undelivered messages cost a fixed
     /// overhead each, so tiny messages cannot pile up by the million.
     fn used(r: *const Receiver) usize {
-        const entries = r.ready.items.len + r.partials.count() + r.pieces;
-        return r.held + r.ready_bytes.items.len + entries * message_overhead;
+        const entries = r.ready.items.len + r.pieces;
+        return r.held + r.ready_bytes.items.len + entries * message_overhead + r.partials.count() * partial_overhead;
     }
 
     /// Advertised receive window.
@@ -362,13 +369,15 @@ pub const Receiver = struct {
         }
         if (data.flags.begin and data.flags.end) return true;
         if (r.interleaving) {
-            // The next TSN always gets in, as the window check above already
-            // bounds it by bytes; otherwise a stalled sender could never finish.
-            if (data.tsn == r.cumulative_tsn +% 1) return true;
             const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
-            const partial = r.partials.getPtr(key) orelse return r.partials.count() < partial_limit and r.pieces < limit;
-            if (data.fsn == partial.next_fsn) return true;
-            return r.pieces < limit and partial.later.items.len < pieces_per_partial;
+            if (r.partials.getPtr(key)) |partial| {
+                if (data.fsn == partial.next_fsn) return true;
+                return r.pieces < limit and partial.later.items.len < pieces_per_partial;
+            }
+            // The next TSN may always start a message, so a stalled sender
+            // can finish; `max_partials` still bounds how many.
+            if (data.flags.begin and data.tsn == r.cumulative_tsn +% 1) return true;
+            return r.partials.count() < partial_limit and r.pieces < limit;
         }
         if (r.assembling) |a| {
             if (data.tsn == a.last_tsn +% 1 and !data.flags.begin and data.stream == a.stream) return true;
@@ -424,6 +433,7 @@ pub const Receiver = struct {
     /// MID rather than by TSN (RFC 8260 section 2.2.3).
     fn processFragment(r: *Receiver, data: chunk.Data) Allocator.Error!Outcome {
         const key: Partial.Key = .{ .stream = data.stream, .unordered = data.flags.unordered, .mid = data.mid };
+        if (r.partials.count() >= max_partials and !r.partials.contains(key)) return .invalid;
         const entry = try r.partials.getOrPut(r.allocator, key);
         if (!entry.found_existing) {
             entry.value_ptr.* = .{ .joined = r.spare };
@@ -691,6 +701,7 @@ pub const Receiver = struct {
 
         for (0..f.count()) |i| {
             const e = f.entry(i);
+            if (e.stream >= r.stream_limit) continue;
             if (r.interleaving) r.dropPartials(e);
             if (e.unordered) continue;
             const st = r.streams.getPtr(e.stream) orelse {
@@ -778,10 +789,10 @@ pub const Receiver = struct {
     }
 
     fn applyReset(r: *Receiver, streams: []const u16) void {
-        for (r.streams.keys(), r.streams.values()) |id, *st| {
-            if (streams.len != 0 and std.mem.indexOfScalar(u16, streams, id) == null) continue;
-            r.removePending(st, st.pending.items.len);
-            st.next_mid = 0;
+        if (streams.len == 0) {
+            for (r.streams.values()) |*st| r.clearStream(st);
+        } else for (streams) |id| {
+            if (r.streams.getPtr(id)) |st| r.clearStream(st);
         }
         // Both MID counters restart with the stream (RFC 8260 section 2.3.2).
         var i: usize = 0;
@@ -794,6 +805,11 @@ pub const Receiver = struct {
             }
             i += 1;
         }
+    }
+
+    fn clearStream(r: *Receiver, st: *Stream) void {
+        r.removePending(st, st.pending.items.len);
+        st.next_mid = 0;
     }
 
     /// Writes a SACK chunk and clears the duplicate list.
@@ -1103,4 +1119,28 @@ test "random I-DATA and DATA traffic keeps the receiver's accounting exact" {
             }
         }
     }
+}
+
+test "I-DATA pieces and partial messages stay capped even at the next TSN" {
+    var r = Receiver.init(testing.allocator, 1, 1 << 20, true);
+    defer r.deinit();
+    // Descending FSNs of one message, never its first fragment, at consecutive TSNs.
+    var tsn: u32 = 1;
+    var fsn: u32 = 5000;
+    while (fsn > 1) : (fsn -= 1) {
+        const data: chunk.Data = .{ .flags = .{}, .tsn = tsn, .stream = 1, .mid = 0, .fsn = fsn, .ppid = 0, .payload = "x" };
+        if (try r.receive(data) == .accepted) tsn += 1;
+    }
+    try testing.expect(r.pieces <= pieces_per_partial);
+
+    var s = Receiver.init(testing.allocator, 1, 1 << 20, true);
+    defer s.deinit();
+    var mid: u32 = 0;
+    const outcome = while (mid < 4 * max_partials) : (mid += 1) {
+        const data: chunk.Data = .{ .flags = .{ .begin = true, .unordered = true }, .tsn = 1 + mid, .stream = 1, .mid = mid, .ppid = 53, .payload = "x" };
+        const result = try s.receive(data);
+        if (result != .accepted) break result;
+    } else Outcome.accepted;
+    try testing.expectEqual(Outcome.invalid, outcome);
+    try testing.expect(s.partials.count() <= max_partials);
 }

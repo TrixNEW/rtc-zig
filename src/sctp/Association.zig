@@ -561,6 +561,7 @@ fn establishParameters(a: *Association, peer_tsn: u32, peer_rwnd: u32, peer_outb
     a.sender.?.partial_reliability = a.forward_tsn;
     a.sender.?.interleaving = a.interleaving;
     a.receiver = .init(a.allocator, peer_tsn, a.config.receive_buffer, a.interleaving);
+    a.receiver.?.stream_limit = a.inbound_streams;
 }
 
 fn establish(a: *Association) void {
