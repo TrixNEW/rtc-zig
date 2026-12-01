@@ -56,6 +56,11 @@ and Bedrock's own configuration were not exercised.
   handshake's CPU time more than three times. On CPUs with AES and carry-less
   multiply instructions (decided at build time) AES-GCM is Zig's as well,
   about twice as fast per record as Mbed TLS's.
+- **DTLS 1.2 only.** Mbed TLS 3.6.7 implements TLS 1.3 but refuses DTLS 1.3,
+  and Pion's released DTLS (v3.1.15) is 1.2 with 1.3 still in progress on its
+  main branch, so no peer tested here would negotiate 1.3. Adding it would
+  mean an unaudited DTLS 1.3 stack or another TLS library; neither is
+  justified while peers use 1.2.
 - **Shared socket.** Many peers share one UDP socket. STUN requests are routed
   by ICE ufrag and responses by transaction ID; an address becomes a route only
   after the peer's own check to it was answered, and a live peer's route is
