@@ -140,11 +140,9 @@ pub const Receiver = struct {
         };
     }
 
-    /// Stored fragments, pending messages, and deferred chunks each stay under
-    /// this count. Inserting into them is linear, and a peer within the
-    /// window could otherwise send tens of thousands of one-byte pieces. A
-    /// peer that respects the window sends far fewer: every fragment but the
-    /// last of a message fills a packet.
+    /// Bound on stored fragments, pending messages, and deferred chunks, whose
+    /// insertion is linear; within the window a peer could otherwise send tens
+    /// of thousands of one-byte pieces.
     fn countLimit(r: *const Receiver) usize {
         return @max(64, r.limit / 256);
     }

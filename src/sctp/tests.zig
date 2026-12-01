@@ -157,14 +157,17 @@ const Sim = struct {
 fn expectConsistent(a: *Association) !void {
     const sender = if (a.sender) |*sender| sender else return;
     var retransmits: usize = 0;
+    var gap_acked: usize = 0;
     var flight: usize = 0;
     var i: usize = 0;
     while (i < sender.outstanding.len) : (i += 1) {
         const o = sender.outstanding.atPtr(i);
         if (o.state == .retransmit) retransmits += 1;
+        if (o.state == .gap_acked) gap_acked += 1;
         if (o.state == .in_flight) flight += o.len;
     }
     try testing.expectEqual(retransmits, sender.retransmits);
+    try testing.expectEqual(gap_acked, sender.gap_acked);
     try testing.expectEqual(flight, sender.flight_size);
 }
 

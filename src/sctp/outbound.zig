@@ -87,6 +87,8 @@ pub const Sender = struct {
     flight_size: usize = 0,
     /// Number of chunks marked for retransmission; avoids scanning an idle queue.
     retransmits: usize = 0,
+    /// Chunks acknowledged only by gap blocks, which a SACK without them reneges.
+    gap_acked: usize = 0,
 
     mtu: usize,
     cwnd: usize,
@@ -342,7 +344,9 @@ pub const Sender = struct {
 
     fn setState(s: *Sender, o: *Outstanding, state: @FieldType(Outstanding, "state")) void {
         if (o.state == .retransmit) s.retransmits -= 1;
+        if (o.state == .gap_acked) s.gap_acked -= 1;
         if (state == .retransmit) s.retransmits += 1;
+        if (state == .gap_acked) s.gap_acked += 1;
         o.state = state;
     }
 
@@ -463,6 +467,7 @@ pub const Sender = struct {
             if (!atOrBefore(o.tsn, cum)) break;
             const front = s.outstanding.popFront().?;
             if (front.state == .retransmit) s.retransmits -= 1;
+            if (front.state == .gap_acked) s.gap_acked -= 1;
             if (front.state == .in_flight or front.state == .retransmit) {
                 if (front.state == .in_flight) s.flight_size -= front.len;
                 acked_bytes += front.len;
@@ -479,6 +484,8 @@ pub const Sender = struct {
         // was sent are ignored rather than trusted.
         var gap_index: usize = 0;
         var i: usize = 0;
+        // With no gap blocks and nothing gap-acked before, nothing changes.
+        if (sack.gapCount() == 0 and s.gap_acked == 0) i = s.outstanding.len;
         while (i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
             const offset = o.tsn -% cum;
