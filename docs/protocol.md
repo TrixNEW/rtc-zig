@@ -110,10 +110,13 @@ and Bedrock's own configuration were not exercised.
   between rtc-zig peers or with Pion when enabled.
 - Tested on Windows 11 and Linux (WSL2, Ubuntu 24.04) on x86_64; macOS is
   untested.
-- Verification: unit and simulation tests in Debug, ReleaseSafe, and
-  ReleaseFast on both systems, ThreadSanitizer on Linux (Mbed TLS included),
-  deterministic mutational fuzzing, coverage-guided fuzzing of STUN, SDP, and
-  SCTP (`zig build fuzz --fuzz=2M`, no failures), allocation-failure tests, the
-  interop runs above, and a two-hour soak (50 connections, one replaced per
-  second, mixed traffic; no loss and flat memory). Not yet done: long fuzzing
-  campaigns, memory sanitizers, and any run of the CI workflow.
+- Verification: unit, simulation, and multi-threaded tests in Debug,
+  ReleaseSafe, and ReleaseFast on both systems, ThreadSanitizer on Linux
+  (Mbed TLS included), deterministic mutational fuzzing, a randomized I-DATA
+  and DATA receiver test that recounts every held byte, coverage-guided
+  fuzzing of STUN, SDP, and SCTP with and without I-DATA
+  (`zig build fuzz -Doptimize=ReleaseSafe --fuzz=2M`, no failures),
+  allocation-failure tests, the interop runs above, and soaks of 35 and 60
+  minutes (50 connections, one replaced per second, mixed traffic; no loss,
+  reordering, or failures). Not yet done: long fuzzing campaigns, AddressSanitizer
+  or Valgrind runs, overnight soaks, and any hosted run of the CI workflow.

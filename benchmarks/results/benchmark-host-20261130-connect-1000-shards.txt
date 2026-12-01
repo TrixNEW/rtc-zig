@@ -1,0 +1,5 @@
+connect 1000 <shards>, both sides in one process, 6 cores / 12 threads, two soaks running at the same time; summaries of 2 trials each
+1 shard: 1028.8 / 1054.1 ms total, 972 / 949 conn/s, p50 951 / 1000 ms, cpu 1.56 ms/conn
+2 shards: 639.5 / 576.9 ms, 1564 / 1733 conn/s, p50 572 / 512 ms, cpu 1.74 / 1.59
+4 shards: 434.4 / 409.6 ms, 2302 / 2441 conn/s, p50 353 / 335 ms, cpu 2.14 / 2.07
+6 shards: 405.3 / 392.5 ms, 2467 / 2548 conn/s, p50 299 / 290 ms, cpu 2.33 / 2.32
