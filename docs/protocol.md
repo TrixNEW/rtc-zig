@@ -118,5 +118,7 @@ and Bedrock's own configuration were not exercised.
   (`zig build fuzz -Doptimize=ReleaseSafe --fuzz=2M`, no failures),
   allocation-failure tests, the interop runs above, and soaks of 35 and 60
   minutes (50 connections, one replaced per second, mixed traffic; no loss,
-  reordering, or failures). Not yet done: long fuzzing campaigns, AddressSanitizer
-  or Valgrind runs, overnight soaks, and any hosted run of the CI workflow.
+  reordering, or failures), and Valgrind memcheck (no errors or leaks) over
+  connection churn and cross-thread round trips. Not yet done: long fuzzing
+  campaigns, AddressSanitizer (unsupported by Zig 0.17),
+  overnight soaks, and any hosted run of the CI workflow.

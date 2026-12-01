@@ -285,7 +285,7 @@ fn rtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, count: usi
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
     defer deinitSides(gpa, &a, &b);
-    _ = try establish(gpa, &a, &b, certificate, 1);
+    gpa.free(try establish(gpa, &a, &b, certificate, 1));
 
     var echo: Echo = .{ .side = &b };
     const thread = try std.Thread.spawn(.{}, Echo.run, .{&echo});
@@ -337,7 +337,7 @@ fn headOfLine(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, cou
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
     defer deinitSides(gpa, &a, &b);
-    _ = try establish(gpa, &a, &b, certificate, 1);
+    gpa.free(try establish(gpa, &a, &b, certificate, 1));
 
     var echo: Echo = .{ .side = &b, .max_echo = 64 };
     const thread = try std.Thread.spawn(.{}, Echo.run, .{&echo});
@@ -454,7 +454,7 @@ fn throughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, siz
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
     defer deinitSides(gpa, &a, &b);
-    _ = try establish(gpa, &a, &b, certificate, 1);
+    gpa.free(try establish(gpa, &a, &b, certificate, 1));
 
     var counter: Counter = .{ .side = &b, .size = size };
     const thread = try std.Thread.spawn(.{}, Counter.run, .{&counter});
@@ -1096,7 +1096,7 @@ fn connectionRtt(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, 
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
     defer deinitSides(gpa, &a, &b);
-    _ = try establish(gpa, &a, &b, certificate, 1);
+    gpa.free(try establish(gpa, &a, &b, certificate, 1));
     const ca = try a.runtime.attach(a.peers.items[0], .{});
     defer ca.release();
     const cb = try b.runtime.attach(b.peers.items[0], .{});
@@ -1150,7 +1150,7 @@ fn connectionThroughput(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certif
     var b: Side = undefined;
     try initSides(gpa, io, &a, &b);
     defer deinitSides(gpa, &a, &b);
-    _ = try establish(gpa, &a, &b, certificate, 1);
+    gpa.free(try establish(gpa, &a, &b, certificate, 1));
     const ca = try a.runtime.attach(a.peers.items[0], .{});
     defer ca.release();
     const cb = try b.runtime.attach(b.peers.items[0], .{});
