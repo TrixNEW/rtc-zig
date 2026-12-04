@@ -968,7 +968,8 @@ pub const Agent = struct {
             try b.addFingerprint();
             outbox.commit(a.bases.items[g.base].socket, g.server, b.finish().len);
         }
-        for (a.relays.items) |relay| try relay.handleTimeout(now, outbox);
+        // One relay's trouble must not hold up the others, the checks, or consent.
+        for (a.relays.items) |relay| relay.handleTimeout(now, outbox) catch {};
         try a.afterRelayProgress();
         a.checkGatheringDone();
 

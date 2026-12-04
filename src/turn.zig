@@ -30,6 +30,8 @@ const channel_refresh = 540 * s;
 /// One per remote candidate the ICE agent may pair with the relay.
 const max_permissions = 32;
 const permission_retry = 5 * s;
+/// A server that keeps calling a fresh nonce stale is given up on.
+const max_stale_nonces = 3;
 const first_channel: u16 = 0x4000;
 
 const Text = struct {
@@ -66,6 +68,7 @@ const Request = struct {
     permission: u8 = 0,
     attempts: u8 = 0,
     retransmit_at: u64 = 0,
+    stale_nonces: u8 = 0,
 };
 
 pub const Client = struct {
@@ -136,7 +139,7 @@ pub const Client = struct {
                 c.fail(now, c.requests.swapRemove(i));
                 continue;
             }
-            try c.send(now, r, outbox);
+            c.send(now, r, outbox) catch {};
             i += 1;
         }
 
@@ -158,17 +161,22 @@ pub const Client = struct {
     }
 
     fn request(c: *Client, now: u64, kind: @FieldType(Request, "kind"), permission: u8, outbox: *net.Outbox) !void {
-        var r: Request = .{ .kind = kind, .transaction = undefined, .permission = permission };
+        return c.requestAgain(now, .{ .kind = kind, .transaction = undefined, .permission = permission }, outbox);
+    }
+
+    fn requestAgain(c: *Client, now: u64, from: Request, outbox: *net.Outbox) !void {
+        var r: Request = .{ .kind = from.kind, .transaction = undefined, .permission = from.permission, .stale_nonces = from.stale_nonces };
         c.random.bytes(&r.transaction);
         try c.requests.append(c.allocator, r);
-        try c.send(now, &c.requests.items[c.requests.items.len - 1], outbox);
+        // A send that fails is retried by the retransmit timer, which gives up in the end.
+        c.send(now, &c.requests.items[c.requests.items.len - 1], outbox) catch {};
     }
 
     fn send(c: *Client, now: u64, r: *Request, outbox: *net.Outbox) !void {
         r.attempts += 1;
         r.retransmit_at = now + (@as(u64, initial_rto_ms) << @intCast(r.attempts - 1)) * ms;
 
-        const space = try outbox.reserve(c.allocator, 512);
+        const space = try outbox.reserve(c.allocator, net.max_datagram);
         const method: stun.Method = switch (r.kind) {
             .allocate => .allocate,
             .refresh => .refresh,
@@ -214,12 +222,15 @@ pub const Client = struct {
         if (m.class == .failure) {
             const code = m.error_code orelse 0;
             if ((code == 401 and c.key == null) or code == 438) {
+                if (code == 438 and r.stale_nonces == max_stale_nonces) return c.fail(now, r);
                 const realm = m.realm orelse return c.fail(now, r);
                 const nonce = m.nonce orelse return c.fail(now, r);
                 if (c.key != null and !std.mem.eql(u8, realm, c.realm.slice())) return c.fail(now, r);
                 if (!c.realm.set(realm) or !c.nonce.set(nonce)) return c.fail(now, r);
                 c.key = stun.longTermKey(c.server.username, realm, c.server.password);
-                return c.request(now, r.kind, r.permission, outbox);
+                var again = r;
+                again.stale_nonces += @intFromBool(code == 438);
+                return c.requestAgain(now, again, outbox);
             }
             return c.fail(now, r);
         }
@@ -378,7 +389,7 @@ pub const Client = struct {
         const key = c.key orelse return;
         var transaction: stun.TransactionId = undefined;
         c.random.bytes(&transaction);
-        const space = outbox.reserve(c.allocator, 512) catch return;
+        const space = outbox.reserve(c.allocator, net.max_datagram) catch return;
         var b = stun.Builder.init(space, .refresh, .request, &transaction) catch return;
         b.addU32(.lifetime, 0) catch return;
         b.add(.username, c.server.username) catch return;
@@ -446,4 +457,37 @@ test "a refused permission is asked for again later" {
     try testing.expectEqual(@as(usize, 0), c.requests.items.len);
     _ = try c.permissionFor(permission_retry, peer, &outbox);
     try testing.expectEqual(@as(usize, 1), c.requests.items.len);
+}
+
+test "long realms and nonces still fit, and endless stale nonces end the allocation" {
+    var prng = std.Random.DefaultPrng.init(3);
+    var c = Client.init(testing.allocator, prng.random(), net.first_relay, .{
+        .address = try IpAddress.parse("192.0.2.1", 3478),
+        .username = "user",
+        .password = "pass",
+    });
+    defer c.deinit();
+    var outbox: net.Outbox = .init(64);
+    defer outbox.deinit(testing.allocator);
+    try c.handleTimeout(0, &outbox);
+    var buffer: [net.max_datagram]u8 = undefined;
+    const realm: [250]u8 = @splat('r');
+    var nonce: [250]u8 = @splat('n');
+
+    var rounds: u8 = 0;
+    while (c.state != .failed and rounds < 10) : (rounds += 1) {
+        var sent: usize = 0;
+        while (outbox.pop(&buffer)) |_| sent += 1;
+        try testing.expectEqual(1, sent);
+        var response: [net.max_datagram]u8 = undefined;
+        var b = try stun.Builder.init(&response, .allocate, .failure, &c.requests.items[0].transaction);
+        try b.addErrorCode(if (rounds == 0) 401 else 438, "");
+        try b.add(.realm, &realm);
+        nonce[0] = 'a' + rounds;
+        try b.add(.nonce, &nonce);
+        const m = try stun.parse(b.finish());
+        try c.handleResponse(rounds, &m, &outbox);
+    }
+    try testing.expectEqual(.failed, c.state);
+    try testing.expectEqual(1 + max_stale_nonces + 1, rounds);
 }
