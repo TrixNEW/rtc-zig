@@ -829,3 +829,134 @@ test "I-DATA completes large messages started on many streams at once" {
     }
     try testing.expectEqual(@as(usize, 0), sim.b.association.receiver.?.partials.count());
 }
+
+/// Two associations wired back to back with no loss, for injecting chunks.
+const Pair = struct {
+    a: Association,
+    b: Association,
+    cookie: [256]u8 = undefined,
+    cookie_len: usize = 0,
+
+    fn init(p: *Pair, seed: u64, config: Association.Config) !void {
+        var prng = std.Random.DefaultPrng.init(seed);
+        p.* = .{ .a = undefined, .b = undefined };
+        p.a.init(testing.allocator, prng.random(), config, mtu);
+        p.b.init(testing.allocator, prng.random(), config, mtu);
+        p.a.connect(0);
+        p.b.connect(0);
+        try p.exchange(0);
+        try testing.expect(p.a.state == .established and p.b.state == .established);
+    }
+
+    fn deinit(p: *Pair) void {
+        p.a.deinit();
+        p.b.deinit();
+    }
+
+    fn exchange(p: *Pair, now: u64) !void {
+        var buffer: [mtu]u8 = undefined;
+        for (0..50) |_| {
+            var moved = false;
+            while (p.a.pollPacket(now, &buffer)) |packet| {
+                moved = true;
+                try p.b.handlePacket(now, packet);
+            }
+            while (p.b.pollPacket(now, &buffer)) |packet| {
+                moved = true;
+                p.keepCookie(packet);
+                try p.a.handlePacket(now, packet);
+            }
+            if (!moved) break;
+        }
+    }
+
+    /// Keeps the state cookie b hands out, for replaying.
+    fn keepCookie(p: *Pair, packet: []const u8) void {
+        var chunks: chunk.Iterator = .{ .bytes = packet[chunk.common_header_len..] };
+        while (chunks.next() catch return) |c| {
+            if (c.type != .init_ack) continue;
+            const cookie = (chunk.Init.parse(c) catch return).cookie orelse return;
+            @memcpy(p.cookie[0..cookie.len], cookie);
+            p.cookie_len = cookie.len;
+        }
+    }
+
+    fn count(association: *Association, kind: std.meta.Tag(Association.Event)) usize {
+        var n: usize = 0;
+        while (association.pollEvent(std.math.maxInt(usize))) |event| n += @intFromBool(event == kind);
+        return n;
+    }
+};
+
+fn injectChunk(to: *Association, now: u64, kind: chunk.Type, value: []const u8) !void {
+    var buffer: [512]u8 = undefined;
+    var w: chunk.Writer = .init(&buffer, .{ .source_port = 5000, .destination_port = 5000, .verification_tag = to.local_tag });
+    @memcpy(w.chunk(kind, 0, value.len).?, value);
+    try to.handlePacket(now, w.finish());
+}
+
+/// An outgoing SSN reset request parameter for `streams`, in a RE-CONFIG chunk.
+fn resetRequest(buffer: []u8, seq: u32, last_tsn: u32, streams: []const u16) []const u8 {
+    const len = 16 + 2 * streams.len;
+    std.mem.writeInt(u16, buffer[0..2], 13, .big);
+    std.mem.writeInt(u16, buffer[2..4], @intCast(len), .big);
+    std.mem.writeInt(u32, buffer[4..8], seq, .big);
+    std.mem.writeInt(u32, buffer[8..12], 0, .big);
+    std.mem.writeInt(u32, buffer[12..16], last_tsn, .big);
+    for (streams, 0..) |id, i| std.mem.writeInt(u16, buffer[16 + 2 * i ..][0..2], id, .big);
+    return buffer[0..std.mem.alignForward(usize, len, 4)];
+}
+
+test "a replayed COOKIE ECHO revives neither a closing nor an aborted association" {
+    var p: Pair = undefined;
+    try p.init(41, .{});
+    defer p.deinit();
+    try testing.expect(p.cookie_len > 0);
+    _ = Pair.count(&p.b, .established);
+
+    p.b.shutdown();
+    const closing = p.b.state;
+    try injectChunk(&p.b, 5 * ms, .cookie_echo, p.cookie[0..p.cookie_len]);
+    try testing.expectEqual(closing, p.b.state);
+    p.b.abort();
+    try injectChunk(&p.b, 6 * ms, .cookie_echo, p.cookie[0..p.cookie_len]);
+    try testing.expectEqual(Association.State.closed, p.b.state);
+    try testing.expectEqual(@as(usize, 0), Pair.count(&p.b, .established));
+}
+
+test "a FORWARD-TSN that completes a deferred stream reset reports it" {
+    var p: Pair = undefined;
+    try p.init(42, .{ .interleaving = false });
+    defer p.deinit();
+    _ = Pair.count(&p.b, .incoming_reset);
+
+    const cum = p.b.receiver.?.cumulative_tsn;
+    var buffer: [32]u8 = undefined;
+    try injectChunk(&p.b, ms, .reconfig, resetRequest(&buffer, p.b.peer_request_seq, cum +% 2, &.{1}));
+    try testing.expect(!p.b.receiver.?.deferredResetDone());
+    var forward: [4]u8 = undefined;
+    std.mem.writeInt(u32, &forward, cum +% 2, .big);
+    try injectChunk(&p.b, 2 * ms, .forward_tsn, &forward);
+    try testing.expectEqual(@as(usize, 1), Pair.count(&p.b, .incoming_reset));
+}
+
+test "stream resets wait while too many are unread, and only name real streams" {
+    var p: Pair = undefined;
+    try p.init(43, .{ .interleaving = false });
+    defer p.deinit();
+    _ = Pair.count(&p.b, .incoming_reset);
+
+    var streams: [64]u16 = undefined;
+    for (&streams, 0..) |*id, i| id.* = @intCast(i);
+    var buffer: [256]u8 = undefined;
+    for (0..20) |_| {
+        const cum = p.b.receiver.?.cumulative_tsn;
+        try injectChunk(&p.b, ms, .reconfig, resetRequest(&buffer, p.b.peer_request_seq, cum, &streams));
+    }
+    try testing.expect(p.b.queued_resets <= 256);
+    try testing.expectEqual(p.b.queued_resets, Pair.count(&p.b, .incoming_reset));
+
+    const cum = p.b.receiver.?.cumulative_tsn;
+    try injectChunk(&p.b, ms, .reconfig, resetRequest(&buffer, p.b.peer_request_seq, cum, &.{ 5, 5, 60000 }));
+    try testing.expectEqual(@as(usize, 1), Pair.count(&p.b, .incoming_reset));
+}

@@ -19,6 +19,9 @@ const atOrBefore = chunk.atOrBefore;
 const ms = std.time.ns_per_ms;
 const s = std.time.ns_per_s;
 
+/// Incoming stream resets reported and not yet polled; more requests wait.
+const max_queued_resets = 256;
+
 pub const SendOptions = outbound.Options;
 pub const sendCost = outbound.cost;
 pub const admitsSend = outbound.admits;
@@ -155,6 +158,8 @@ pending_resets: std.ArrayList(u16) = .empty,
 response_due: ?Response = null,
 deferred_streams: [64]u16 = undefined,
 deferred_stream_count: usize = 0,
+/// An incoming reset answered `in_progress` waits for earlier data.
+reset_deferred: bool = false,
 
 /// Packets with their own verification tag (INIT ACK, ABORT, SHUTDOWN
 /// COMPLETE) that cannot be bundled with anything else.
@@ -166,6 +171,9 @@ shutdown_ack_due: bool = false,
 events: std.ArrayList(PendingEvent) = .empty,
 event_head: usize = 0,
 queued_messages: usize = 0,
+/// `incoming_reset` events not yet polled, which bound how many more
+/// reset requests are taken while the application is not reading.
+queued_resets: usize = 0,
 
 const PendingEvent = union(enum) {
     event: Event,
@@ -222,7 +230,8 @@ pub fn peekMessageSize(a: *const Association) ?usize {
 }
 
 fn emit(a: *Association, event: Event) void {
-    a.events.append(a.allocator, .{ .event = event }) catch {};
+    a.events.append(a.allocator, .{ .event = event }) catch return;
+    if (event == .incoming_reset) a.queued_resets += 1;
 }
 
 /// Events stop at the first message larger than `message_limit`, so nothing
@@ -237,7 +246,10 @@ pub fn pollEvent(a: *Association, message_limit: usize) ?Event {
         }
         a.event_head += 1;
         switch (entry) {
-            .event => |event| return event,
+            .event => |event| {
+                if (event == .incoming_reset) a.queued_resets -= 1;
+                return event;
+            },
             .message => {
                 a.queued_messages -= 1;
                 const delivery = a.receiver.?.pollDelivery() orelse continue;
@@ -248,6 +260,7 @@ pub fn pollEvent(a: *Association, message_limit: usize) ?Event {
     a.events.clearRetainingCapacity();
     a.event_head = 0;
     a.queued_messages = 0;
+    a.queued_resets = 0;
     if (a.receiver) |*receiver| {
         receiver.releaseDelivered();
         // A peer stalled on a closed window probes only every RTO.
@@ -354,8 +367,9 @@ pub fn handlePacket(a: *Association, now: u64, packet: []const u8) Allocator.Err
             try receiver.completeDeferred();
             // The replayed chunks may have completed messages.
             a.queueDeliveries();
-            if (receiver.deferredResetDone()) a.finishDeferredReset();
         }
+        // FORWARD-TSN can also complete it, inside `Receiver.forward`.
+        if (a.reset_deferred and receiver.deferredResetDone()) a.finishDeferredReset();
     }
     a.startPendingResets();
 }
@@ -524,7 +538,17 @@ fn handleCookieEcho(a: *Association, head: chunk.Header, c: chunk.Chunk) Allocat
         }
         if (!same_local and same_peer and cookie.local_tie == 0 and cookie.peer_tie == 0) return false;
         if (!same_local) return false;
-        // Cases B and D: our tag matches, so adopt the peer's tag from the cookie.
+        switch (a.state) {
+            .cookie_wait, .cookie_echoed => {},
+            // Case D: our COOKIE ACK was lost; answer again, change nothing.
+            .established => {
+                a.cookie_ack_due = same_peer;
+                return same_peer;
+            },
+            // A replayed cookie must not revive a closed or closing association.
+            else => return false,
+        }
+        // Case B: our tag matches, so adopt the peer's tag from the cookie.
         a.peer_tag = cookie.peer_tag;
     } else {
         a.local_tag = cookie.local_tag;
@@ -732,11 +756,23 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
     }
 
     var streams_buffer: [64]u16 = undefined;
-    const count = (value.len - 12) / 2;
-    if (count > streams_buffer.len) return a.respond(seq, .denied);
-    for (0..count) |i| streams_buffer[i] = std.mem.readInt(u16, value[12 + i * 2 ..][0..2], .big);
+    if ((value.len - 12) / 2 > streams_buffer.len) return a.respond(seq, .denied);
+    // Streams the peer cannot send on have nothing to reset.
+    var count: usize = 0;
+    for (0..(value.len - 12) / 2) |i| {
+        const id = std.mem.readInt(u16, value[12 + i * 2 ..][0..2], .big);
+        if (id >= a.inbound_streams or std.mem.indexOfScalar(u16, streams_buffer[0..count], id) != null) continue;
+        streams_buffer[count] = id;
+        count += 1;
+    }
     const streams = streams_buffer[0..count];
 
+    // Not consumed, so the peer's retry is processed once the earlier reset
+    // is done, or the application has read the resets already reported.
+    if (a.queued_resets + count > max_queued_resets) {
+        a.response_due = .{ .seq = seq, .result = .in_progress };
+        return;
+    }
     if (!a.receiver.?.deferredResetDone()) {
         // Not consumed, so the peer's retry is processed once the earlier reset is done.
         a.response_due = .{ .seq = seq, .result = .in_progress };
@@ -747,6 +783,7 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
         for (streams) |id| a.emit(.{ .incoming_reset = id });
     } else {
         a.respond(seq, .in_progress);
+        a.reset_deferred = true;
         a.deferred_stream_count = count;
         @memcpy(a.deferred_streams[0..count], streams);
     }
@@ -755,6 +792,7 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
 fn finishDeferredReset(a: *Association) void {
     for (a.deferred_streams[0..a.deferred_stream_count]) |id| a.emit(.{ .incoming_reset = id });
     a.deferred_stream_count = 0;
+    a.reset_deferred = false;
     if (a.last_response) |*last| {
         if (last.result == .in_progress) {
             last.result = .success_performed;
