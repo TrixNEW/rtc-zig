@@ -72,7 +72,8 @@ fn Weierstrass(comptime Curve: type) type {
         }
 
         fn genPublic(grp: *c.mbedtls_ecp_group, d: *c.mbedtls_mpi, q: *c.mbedtls_ecp_point, f_rng: Rng, p_rng: ?*anyopaque) c_int {
-            const secret = randomScalar(f_rng, p_rng) catch return random_failed;
+            var secret = randomScalar(f_rng, p_rng) catch return random_failed;
+            defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
             var secret_bytes = secret.toBytes(.big);
             defer std.crypto.secureZero(u8, &secret_bytes);
             const public = Curve.basePoint.mul(secret_bytes, .big) catch return bad_input;
@@ -113,7 +114,12 @@ fn Weierstrass(comptime Curve: type) type {
                 if (r_scalar.isZero()) continue;
                 var k_inverse = k.invert();
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&k_inverse));
-                const s_scalar = k_inverse.mul(e.add(r_scalar.mul(secret)));
+                // r·d and e + r·d each reveal the key too.
+                var rd = r_scalar.mul(secret);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&rd));
+                var sum = e.add(rd);
+                defer std.crypto.secureZero(u8, std.mem.asBytes(&sum));
+                const s_scalar = k_inverse.mul(sum);
                 if (s_scalar.isZero()) continue;
                 const ret = writeScalar(r, r_scalar);
                 if (ret != 0) return ret;
