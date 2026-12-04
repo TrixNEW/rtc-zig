@@ -68,7 +68,8 @@ const Outstanding = struct {
     transmissions: u8 = 1,
     misses: u8 = 0,
     fast_retransmitted: bool = false,
-    state: enum { in_flight, gap_acked, retransmit, abandoned } = .in_flight,
+    /// `reneged` lasts only within `Sender.onSack`.
+    state: enum { in_flight, gap_acked, retransmit, abandoned, reneged } = .in_flight,
 };
 
 pub const Stream = struct {
@@ -552,14 +553,22 @@ pub const Sender = struct {
                 // The receiver reneged, or this SACK was overtaken by a newer
                 // one: count a miss and let fast retransmit or T3 recover it
                 // (RFC 9260 section 6.2.1).
-                s.setState(o, .in_flight);
-                s.flight_size += o.len;
-                o.misses += 1;
+                s.setState(o, .reneged);
                 reneged = true;
             }
         }
 
         if (highest_newly_acked) |highest| s.countMisses(highest);
+        // After countMisses, so this SACK counts one miss for them, not two.
+        if (reneged) {
+            for (0..s.outstanding.len) |j| {
+                const o = s.outstanding.atPtr(j);
+                if (o.state != .reneged) continue;
+                s.setState(o, .in_flight);
+                s.flight_size += o.len;
+                o.misses += 1;
+            }
+        }
 
         if (s.fast_recovery_exit) |exit| {
             if (!before(cum, exit)) s.fast_recovery_exit = null;
