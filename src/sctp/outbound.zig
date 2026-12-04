@@ -48,6 +48,8 @@ const Message = struct {
     fragmented: bool = false,
     /// Chunks still in the retransmission queue.
     chunks: u32 = 0,
+    /// TSN of the first chunk, once cut.
+    first_tsn: u32 = 0,
     abandoned: bool = false,
 
     fn fullySent(m: *const Message) bool {
@@ -449,6 +451,7 @@ pub const Sender = struct {
 
             s.outstanding.pushBackAssumeCapacity(o);
             s.next_tsn +%= 1;
+            if (m.sent == 0) m.first_tsn = o.tsn;
             m.sent += len;
             m.next_fsn +%= 1;
             m.chunks += 1;
@@ -666,10 +669,15 @@ pub const Sender = struct {
     /// Abandons every chunk of `m`, sent or not (RFC 3758 section 3.5).
     fn abandon(s: *Sender, m: *Message) void {
         m.abandoned = true;
-        var i: usize = 0;
-        while (i < s.outstanding.len) : (i += 1) {
+        // Only the message's own span of the queue is visited, so abandoning
+        // many messages stays linear.
+        var i = s.indexOf(m.first_tsn) orelse 0;
+        var left = m.chunks;
+        while (left > 0 and i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
-            if (o.message != m or o.state == .abandoned) continue;
+            if (o.message != m) continue;
+            left -= 1;
+            if (o.state == .abandoned) continue;
             if (o.state == .in_flight) s.flight_size -= o.len;
             s.held -= o.len;
             s.setState(o, .abandoned);
@@ -710,14 +718,19 @@ pub const Sender = struct {
         return next;
     }
 
+    /// Where `tsn` sits in `outstanding`, which holds consecutive TSNs.
+    fn indexOf(s: *const Sender, tsn: u32) ?usize {
+        const front = s.outstanding.front() orelse return null;
+        const i = tsn -% front.tsn;
+        return if (i < s.outstanding.len) i else null;
+    }
+
     fn updateAdvancedAck(s: *Sender) void {
         if (!s.partial_reliability) return;
         if (before(s.advanced_ack, s.cumulative_ack)) s.advanced_ack = s.cumulative_ack;
-        var i: usize = 0;
-        while (i < s.outstanding.len) : (i += 1) {
+        while (s.indexOf(s.advanced_ack +% 1)) |i| {
             const o = s.outstanding.atPtr(i);
-            if (!before(s.advanced_ack, o.tsn)) continue;
-            if (o.tsn != s.advanced_ack +% 1 or o.state != .abandoned) break;
+            if (o.state != .abandoned) break;
             s.advanced_ack = o.tsn;
         }
         if (s.advanced_ack != s.cumulative_ack) s.forward_tsn_needed = true;

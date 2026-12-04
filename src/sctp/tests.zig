@@ -960,3 +960,36 @@ test "stream resets wait while too many are unread, and only name real streams" 
     try injectChunk(&p.b, ms, .reconfig, resetRequest(&buffer, p.b.peer_request_seq, cum, &.{ 5, 5, 60000 }));
     try testing.expectEqual(@as(usize, 1), Pair.count(&p.b, .incoming_reset));
 }
+
+fn injectSack(to: *Association, now: u64, cum: u32, gaps: []const [2]u16) !void {
+    var value: [12 + 4 * 8]u8 = undefined;
+    std.mem.writeInt(u32, value[0..4], cum, .big);
+    std.mem.writeInt(u32, value[4..8], 1 << 20, .big);
+    std.mem.writeInt(u16, value[8..10], @intCast(gaps.len), .big);
+    std.mem.writeInt(u16, value[10..12], 0, .big);
+    for (gaps, 0..) |g, i| {
+        std.mem.writeInt(u16, value[12 + i * 4 ..][0..2], g[0], .big);
+        std.mem.writeInt(u16, value[14 + i * 4 ..][0..2], g[1], .big);
+    }
+    try injectChunk(to, now, .sack, value[0 .. 12 + gaps.len * 4]);
+}
+
+test "abandoning many partially reliable messages at once stays linear" {
+    var p: Pair = undefined;
+    try p.init(44, .{ .interleaving = false });
+    defer p.deinit();
+    var buffer: [mtu]u8 = undefined;
+    while (true) p.a.send(1, 53, "x", .{ .max_retransmits = 0 }) catch break;
+    while (p.a.pollPacket(1, &buffer)) |_| {}
+    const sender = &p.a.sender.?;
+    const outstanding: u16 = @intCast(sender.outstanding.len);
+    try testing.expect(outstanding > 5000);
+    const cum = sender.cumulative_ack;
+
+    const start = std.Io.Timestamp.now(testing.io, .awake);
+    // Three reports missing everything below the top chunk abandon them all.
+    for (0..3) |i| try injectSack(&p.a, 2 + i, cum, &.{.{ outstanding - 2, outstanding - 2 + @as(u16, @intCast(i)) }});
+    const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake));
+    try testing.expect(elapsed.nanoseconds < 300 * ms);
+    try testing.expect(sender.advanced_ack -% sender.cumulative_ack >= outstanding - 3);
+}
