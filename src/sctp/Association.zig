@@ -20,6 +20,9 @@ const ms = std.time.ns_per_ms;
 const s = std.time.ns_per_s;
 
 pub const SendOptions = outbound.Options;
+pub const sendCost = outbound.cost;
+pub const admitsSend = outbound.admits;
+pub const largestAdmissible = outbound.largestAdmissible;
 
 pub const Config = struct {
     port: u16 = 5000,
@@ -27,6 +30,9 @@ pub const Config = struct {
     /// Streams offered in each direction; per-stream state is allocated lazily.
     max_streams: u16 = 1024,
     receive_buffer: u32 = 1 << 20,
+    /// Memory for outgoing messages until they are acknowledged or abandoned,
+    /// counting `outbound.cost` per message. One stream gets at most three
+    /// quarters, and less while others hold some; see `outbound.admits`.
     send_buffer: u32 = 1 << 20,
     initial_cwnd_mtus: u8 = 10,
     timing: outbound.Timing = .{},
@@ -878,6 +884,17 @@ pub fn send(a: *Association, stream: u16, ppid: u32, data: []const u8, options: 
 pub fn bufferedAmount(a: *const Association, stream: u16) usize {
     const sender = if (a.sender) |*sender| sender else return 0;
     return sender.bufferedAmount(stream);
+}
+
+/// What the send buffer holds against `Config.send_buffer`, in `outbound.cost` units.
+pub fn sendCharged(a: *const Association) usize {
+    const sender = if (a.sender) |*sender| sender else return 0;
+    return sender.charged;
+}
+
+pub fn streamCharged(a: *const Association, stream: u16) usize {
+    const sender = if (a.sender) |*sender| sender else return 0;
+    return sender.streamCharged(stream);
 }
 
 pub fn setBufferedAmountLowThreshold(a: *Association, stream: u16, threshold: usize) Allocator.Error!void {

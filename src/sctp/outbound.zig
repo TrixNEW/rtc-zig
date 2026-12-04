@@ -78,7 +78,29 @@ pub const Stream = struct {
     /// Bytes accepted but not yet cut into chunks.
     buffered: usize = 0,
     low_threshold: usize = 0,
+    /// `cost` of the stream's messages still allocated.
+    charged: usize = 0,
 };
+
+/// What a message of `len` bytes counts against `Sender.limit` until it is
+/// freed: its payload and bookkeeping, so tiny messages cannot amplify memory.
+pub fn cost(len: usize) usize {
+    return len + @sizeOf(Message);
+}
+
+/// Whether a stream already charged `stream` may take `amount` more while the
+/// association is charged `total` of `limit`. A stream may hold at most three
+/// times what stays free, so a quarter of `limit` is always left to streams
+/// with less queued, however busy one gets.
+pub fn admits(limit: usize, total: usize, stream: usize, amount: usize) bool {
+    if (total > limit or amount > limit - total) return false;
+    return @as(u64, stream) + amount <= 3 * @as(u64, limit - total - amount);
+}
+
+/// The largest `cost` one stream can ever be admitted, with nothing else held.
+pub fn largestAdmissible(limit: usize) usize {
+    return @intCast(3 * @as(u64, limit) / 4);
+}
 
 pub const Sender = struct {
     allocator: Allocator,
@@ -119,8 +141,11 @@ pub const Sender = struct {
     peer_buffer: usize,
     /// Size of the multi-chunk messages started and not yet fully acknowledged.
     fragmented_bytes: usize = 0,
-    /// Bytes held for sending or retransmission, bounded by `limit`.
+    /// Bytes held for sending or retransmission.
     held: usize = 0,
+    /// `cost` of every message still allocated, bounded by `limit` except
+    /// for messages enqueued as already admitted.
+    charged: usize = 0,
     limit: usize,
     forward_tsn_needed: bool = false,
     partial_reliability: bool = true,
@@ -168,6 +193,9 @@ pub const Sender = struct {
 
     /// A message and its payload share one allocation.
     fn destroy(s: *Sender, m: *Message) void {
+        const charge = cost(m.data.len);
+        s.charged -= charge;
+        s.streams.getPtr(m.stream).?.charged -= charge;
         if (m.expires_at != null) s.expiring -= 1;
         if (m.fragmented) s.fragmented_bytes -= m.data.len;
         const block: [*]align(@alignOf(Message)) u8 = @ptrCast(m);
@@ -195,7 +223,9 @@ pub const Sender = struct {
     /// than ever dropping a message silently.
     pub fn enqueue(s: *Sender, now: u64, id: u16, ppid: u32, data: []const u8, options: Options) error{ WouldBlock, OutOfMemory }!void {
         std.debug.assert(data.len > 0);
-        if (!options.admitted and s.held + data.len > s.limit) return error.WouldBlock;
+        const charge = cost(data.len);
+        const stream_charged = if (s.streams.getPtr(id)) |st| st.charged else 0;
+        if (!options.admitted and !admits(s.limit, s.charged, stream_charged, charge)) return error.WouldBlock;
 
         const entry = try s.streams.getOrPut(s.allocator, id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
@@ -216,7 +246,14 @@ pub const Sender = struct {
         st.queue.pushBackAssumeCapacity(m);
         if (m.expires_at != null) s.expiring += 1;
         st.buffered += data.len;
+        st.charged += charge;
         s.held += data.len;
+        s.charged += charge;
+    }
+
+    pub fn streamCharged(s: *const Sender, id: u16) usize {
+        const st = s.streams.getPtr(id) orelse return 0;
+        return st.charged;
     }
 
     pub fn hasQueued(s: *const Sender, id: u16) bool {

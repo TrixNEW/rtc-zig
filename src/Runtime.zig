@@ -683,6 +683,7 @@ fn flushPeer(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
     rt.trackUfrag(index, p);
     if (rt.config.shard != null) rt.trackConnected(index, p);
     rt.drainTransmits(current, index, p);
+    if (slot.connection) |c| c.refresh(p);
     rt.schedule(index, p);
     rt.queueEvents(index);
 }

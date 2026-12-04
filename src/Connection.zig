@@ -5,6 +5,10 @@
 //! - `send` returns at once, or fails with `error.WouldBlock` and queues
 //!   nothing. Accepted messages reach SCTP in order unless the connection
 //!   ends first, which `stats().abandoned` counts.
+//! - Admission is per channel. A send counts against SCTP's `send_buffer`
+//!   with the same fair-share rule as `Peer.send`, so a channel with a
+//!   backlog never makes another channel's send block, and what the send
+//!   queue holds always fits SCTP: no channel waits behind another's.
 //! - Incoming messages wait in SCTP, against its receive window, until the
 //!   receive queue has room. `pauseReceive` stops new ones; once the peer
 //!   ends, everything received is delivered and `closed` comes last.
@@ -21,24 +25,31 @@ const Connection = @This();
 const std = @import("std");
 const Peer = @import("Peer.zig");
 const Runtime = @import("Runtime.zig");
+const Association = @import("sctp/Association.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Options = struct {
-    /// Bytes of outgoing messages queued ahead of SCTP's own send buffer.
+    /// Bytes of outgoing records on their way to the runtime's thread. SCTP's
+    /// `send_buffer` is what bounds the backlog; this only bounds a burst.
     send_queue: u32 = 512 * 1024,
     /// Bytes of incoming events queued for the application. Must hold the
     /// peer's largest message, `Peer.Config.max_message_size`.
     receive_queue: u32 = 512 * 1024,
+    /// Most bytes one channel may have accepted and not yet transmitted;
+    /// `bufferedAmountOf` must stay within it. Zero leaves only the fair
+    /// share of `send_buffer`.
+    channel_limit: u32 = 0,
 };
 
 pub const SendError = error{
-    /// The send queue is full; nothing was queued.
+    /// The channel's share of the buffers is used up; nothing was queued.
     WouldBlock,
     /// The peer has ended or been destroyed.
     Closed,
     /// The channel is not open, or the handle is stale.
     InvalidChannel,
-    /// Larger than the remote accepts or than the send queue can ever hold.
+    /// Larger than the remote accepts, or than one channel can ever have
+    /// accepted at once, so retrying cannot help.
     MessageTooLarge,
 };
 
@@ -65,6 +76,10 @@ pub const Stats = struct {
     queued: usize,
     /// Bytes SCTP holds until they are acknowledged.
     unacknowledged: usize,
+    /// Messages `send` and `sendBatch` accepted.
+    accepted: u64,
+    /// Calls that failed with `error.WouldBlock`.
+    refused: u64,
     /// Accepted messages dropped because the connection ended first, or
     /// whose channel closed before they reached SCTP.
     abandoned: u64,
@@ -94,6 +109,24 @@ fn recordSize(len: usize) usize {
 
 /// Largest channel event record: a channel_open with the longest label and protocol.
 const control_reserve = recordSize(2 * 1024);
+
+/// What SCTP charges for a message; empty ones travel as one byte.
+fn messageCost(len: usize) usize {
+    return Association.sendCost(@max(len, 1));
+}
+
+/// Send accounting for one channel slot. The queue figures follow the
+/// records in `outbound`, whichever generation of the slot they were for.
+/// The SCTP figures are the runtime's last look, which only DCEP messages
+/// can leave below the truth, so admitting against them does not overfill
+/// SCTP.
+const ChannelQueue = struct {
+    /// The open channel's generation, shifted left, plus one; zero when closed.
+    tag: u32 = 0,
+    queued_bytes: usize = 0,
+    queued_cost: usize = 0,
+    sctp: Peer.SendCharge = .{},
+};
 
 /// A byte ring of records. Only the writer moves `tail`, only the reader
 /// `head`, both under the connection lock; the reader may read records it
@@ -180,8 +213,14 @@ outbound: Ring,
 inbound: Ring,
 /// Inbound bytes of the event `receive` last returned, released on the next call.
 borrowed: usize = 0,
-/// Per channel index: the open channel's generation, shifted left, plus one.
-channels: []u32,
+/// Indexed by channel slot.
+queues: []ChannelQueue,
+/// Sum of `queued_cost` over `queues`.
+queued_cost: usize = 0,
+/// The runtime's last look at SCTP's whole charge, like `ChannelQueue.sctp`.
+sctp_charged: usize = 0,
+accepted: u64 = 0,
+refused: u64 = 0,
 remote_max_message: u64 = 0,
 close_reason: ?Peer.CloseReason = null,
 close_returned: bool = false,
@@ -200,8 +239,9 @@ close_deadline: ?u64 = null,
 
 // Fixed at creation.
 handle: Runtime.Handle,
-/// SCTP's send buffer, which no single message may exceed.
-max_outgoing: usize,
+/// SCTP's `send_buffer`.
+limit: usize,
+channel_limit: usize,
 
 scheduled: std.atomic.Value(bool) = .init(false),
 task: Runtime.Task = .{ .run = runTask },
@@ -220,12 +260,13 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
     errdefer outbound.deinit(allocator);
     var inbound: Ring = try .init(allocator, options.receive_queue);
     errdefer inbound.deinit(allocator);
-    const channels = try allocator.alloc(u32, peer.config.max_channels);
-    @memset(channels, 0);
+    const queues = try allocator.alloc(ChannelQueue, peer.config.max_channels);
+    @memset(queues, .{});
     // Channels already open were reported through `Runtime.pollEvent`; they
     // can be used at once.
-    for (peer.channels.items, 0..) |slot, i| {
-        if (slot.used and slot.state == .open) channels[i] = @as(u32, slot.generation) << 1 | 1;
+    for (peer.channels.items[0..@min(peer.channels.items.len, queues.len)], 0..) |slot, i| {
+        if (slot.used and slot.state == .open) queues[i].tag = @as(u32, slot.generation) << 1 | 1;
+        queues[i].sctp = peer.channelSendCharge(i);
     }
     c.* = .{
         .allocator = allocator,
@@ -233,9 +274,11 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
         .runtime = rt,
         .outbound = outbound,
         .inbound = inbound,
-        .channels = channels,
+        .queues = queues,
+        .sctp_charged = peer.sendCharge().charged,
         .handle = handle,
-        .max_outgoing = peer.config.sctp.send_buffer,
+        .limit = peer.config.sctp.send_buffer,
+        .channel_limit = options.channel_limit,
         .remote_max_message = peer.remoteMaxMessageSize() orelse 0,
     };
     return c;
@@ -245,7 +288,7 @@ pub fn release(c: *Connection) void {
     if (c.refs.fetchSub(1, .acq_rel) != 1) return;
     c.outbound.deinit(c.allocator);
     c.inbound.deinit(c.allocator);
-    c.allocator.free(c.channels);
+    c.allocator.free(c.queues);
     c.allocator.destroy(c);
 }
 
@@ -261,40 +304,57 @@ pub fn send(c: *Connection, channel: Peer.Channel, data: []const u8, binary: boo
     return c.sendBatch(channel, &.{data}, binary);
 }
 
-/// Queues all of `messages` on `channel`, in order, or none of them.
+/// Queues all of `messages` on `channel`, in order, or none of them. The
+/// batch is admitted as a whole, so one larger than a channel can ever have
+/// accepted fails with `error.MessageTooLarge` rather than blocking forever.
 pub fn sendBatch(c: *Connection, channel: Peer.Channel, messages: []const []const u8, binary: bool) SendError!void {
-    var total: usize = 0;
+    var bytes: usize = 0;
+    var cost: usize = 0;
+    var records: usize = 0;
     for (messages) |m| {
-        if (m.len > c.max_outgoing) return error.MessageTooLarge;
-        total +|= recordSize(m.len);
+        bytes +|= m.len;
+        cost +|= messageCost(m.len);
+        records +|= recordSize(m.len);
     }
 
     c.lock();
     defer c.unlock();
     if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
-    if (!c.isOpenLocked(channel)) return error.InvalidChannel;
+    const q = c.queueOf(channel) orelse return error.InvalidChannel;
     for (messages) |m| {
         if (c.remote_max_message != 0 and m.len > c.remote_max_message) return error.MessageTooLarge;
     }
-    if (total > c.outbound.bytes.len) return error.MessageTooLarge;
-    if (total > c.outbound.bytes.len - c.outbound.used) {
-        c.send_blocked = true;
-        return error.WouldBlock;
-    }
+    if (records > c.outbound.bytes.len or
+        cost > Association.largestAdmissible(c.limit) or
+        (c.channel_limit != 0 and bytes > c.channel_limit)) return error.MessageTooLarge;
+
+    const unsent = q.queued_bytes + q.sctp.unsent;
+    if (records > c.outbound.bytes.len - c.outbound.used or
+        !Association.admitsSend(c.limit, c.queued_cost + c.sctp_charged, q.queued_cost + q.sctp.charged, cost) or
+        (c.channel_limit != 0 and bytes > c.channel_limit -| unsent)) return c.refuseLocked();
     // Wrap padding can still leave too little contiguous room, so reserve
     // every record before committing to any of them.
     const saved = .{ c.outbound.head, c.outbound.tail, c.outbound.used };
     for (messages) |m| {
         const record = c.outbound.reserve(recordSize(m.len)) orelse {
             c.outbound.head, c.outbound.tail, c.outbound.used = saved;
-            c.send_blocked = true;
-            return error.WouldBlock;
+            return c.refuseLocked();
         };
         const header: *Header = @ptrCast(record.ptr);
         header.* = .{ .len = @intCast(m.len), .channel = channel, .kind = .message, .flags = .{ .binary = binary } };
         @memcpy(record[@sizeOf(Header)..][0..m.len], m);
     }
+    q.queued_bytes += bytes;
+    q.queued_cost += cost;
+    c.queued_cost += cost;
+    c.accepted += messages.len;
     c.scheduleLocked();
+}
+
+fn refuseLocked(c: *Connection) SendError {
+    c.send_blocked = true;
+    c.refused += 1;
+    return error.WouldBlock;
 }
 
 /// Closes `channel` after the messages queued before it.
@@ -302,11 +362,8 @@ pub fn closeChannel(c: *Connection, channel: Peer.Channel) SendError!void {
     c.lock();
     defer c.unlock();
     if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
-    if (!c.isOpenLocked(channel)) return error.InvalidChannel;
-    const record = c.outbound.reserve(recordSize(0)) orelse {
-        c.send_blocked = true;
-        return error.WouldBlock;
-    };
+    if (c.queueOf(channel) == null) return error.InvalidChannel;
+    const record = c.outbound.reserve(recordSize(0)) orelse return c.refuseLocked();
     const header: *Header = @ptrCast(record.ptr);
     header.* = .{ .len = 0, .channel = channel, .kind = .close_channel };
     c.scheduleLocked();
@@ -332,9 +389,10 @@ pub fn abort(c: *Connection) void {
     c.scheduleLocked();
 }
 
-fn isOpenLocked(c: *const Connection, channel: Peer.Channel) bool {
-    if (channel.index >= c.channels.len) return false;
-    return c.channels[channel.index] == (@as(u32, channel.generation) << 1 | 1);
+fn queueOf(c: *Connection, channel: Peer.Channel) ?*ChannelQueue {
+    if (channel.index >= c.queues.len) return null;
+    const q = &c.queues[channel.index];
+    return if (q.tag == (@as(u32, channel.generation) << 1 | 1)) q else null;
 }
 
 /// The next event, or null when none is queued. The previous event's data
@@ -401,10 +459,25 @@ pub fn bufferedAmount(c: *Connection) usize {
     return queued + c.unacknowledged.load(.acquire);
 }
 
+/// Bytes accepted on `channel` and not yet transmitted, as of the runtime's
+/// last look; WebRTC's `bufferedAmount`. Zero for a channel not open.
+pub fn bufferedAmountOf(c: *Connection, channel: Peer.Channel) usize {
+    c.lock();
+    defer c.unlock();
+    const q = c.queueOf(channel) orelse return 0;
+    return q.queued_bytes + q.sctp.unsent;
+}
+
 pub fn stats(c: *Connection) Stats {
     c.lock();
     defer c.unlock();
-    return .{ .queued = c.outbound.used, .unacknowledged = c.unacknowledged.load(.acquire), .abandoned = c.abandoned };
+    return .{
+        .queued = c.outbound.used,
+        .unacknowledged = c.unacknowledged.load(.acquire),
+        .accepted = c.accepted,
+        .refused = c.refused,
+        .abandoned = c.abandoned,
+    };
 }
 
 pub const Token = u32;
@@ -455,13 +528,15 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
 
     if (abort_requested) return c.abortPeer(p);
 
+    // Admission left room in SCTP for everything queued, so nothing here
+    // waits behind a busy channel.
     var consumed: usize = 0;
     var dropped: u64 = 0;
     while (outbound.peek(consumed)) |record| {
         const h = record.header;
         switch (h.kind) {
-            .message => p.send(h.channel, record.payload, h.flags.binary) catch |err| switch (err) {
-                error.WouldBlock, error.OutOfMemory => break,
+            .message => p.sendAdmitted(h.channel, record.payload, h.flags.binary) catch |err| switch (err) {
+                error.OutOfMemory => break,
                 error.InvalidState, error.MessageTooLarge => dropped += 1,
             },
             .close_channel => p.closeChannel(h.channel),
@@ -473,7 +548,7 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
     var wake = false;
     c.lock();
     if (consumed != 0) {
-        c.outbound.consume(consumed);
+        c.moveToSctpLocked(consumed);
         wake = c.send_blocked;
         c.send_blocked = false;
     }
@@ -497,11 +572,63 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
     syncPause(p, paused);
 }
 
+/// Consumes the first `span` bytes of queued records, which the runtime
+/// handed to SCTP, and moves their charge to the SCTP figures until the next
+/// `refresh` replaces those with the truth.
+fn moveToSctpLocked(c: *Connection, span: usize) void {
+    var offset: usize = 0;
+    while (offset < span) {
+        const record = c.outbound.peek(offset).?;
+        offset += record.span;
+        const h = record.header;
+        if (h.kind != .message) continue;
+        const q = &c.queues[h.channel.index];
+        const cost = messageCost(h.len);
+        q.queued_bytes -= h.len;
+        q.queued_cost -= cost;
+        c.queued_cost -= cost;
+        q.sctp.charged += cost;
+        q.sctp.unsent += h.len;
+        c.sctp_charged += cost;
+    }
+    c.outbound.consume(span);
+}
+
+fn dropQueuedLocked(c: *Connection) void {
+    c.abandoned += c.outbound.countMessages();
+    c.outbound.consume(c.outbound.used);
+    for (c.queues) |*q| {
+        q.queued_bytes = 0;
+        q.queued_cost = 0;
+    }
+    c.queued_cost = 0;
+}
+
+/// After the runtime has transmitted: SCTP may have cut, freed, or dropped
+/// messages since `pump`, so senders get the current figures, and blocked
+/// ones a wakeup if anything was freed.
+pub fn refresh(c: *Connection, p: *const Peer) void {
+    c.lock();
+    var freed = false;
+    const total = p.sendCharge().charged;
+    freed = total < c.sctp_charged;
+    c.sctp_charged = total;
+    const slots = @min(p.channelSlots(), c.queues.len);
+    for (c.queues[0..slots], 0..) |*q, i| {
+        const now = p.channelSendCharge(i);
+        freed = freed or now.charged < q.sctp.charged or now.unsent < q.sctp.unsent;
+        q.sctp = now;
+    }
+    const wake = freed and c.send_blocked;
+    if (wake) c.send_blocked = false;
+    c.unlock();
+    if (wake) c.signal();
+}
+
 fn abortPeer(c: *Connection, p: *Peer) void {
     p.abort();
     c.lock();
-    c.abandoned += c.outbound.countMessages();
-    c.outbound.consume(c.outbound.used);
+    c.dropQueuedLocked();
     c.abort_requested = false;
     c.unlock();
     syncPause(p, false);
@@ -564,7 +691,7 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
             .channel_open => |ch| {
                 const info = p.channelInfo(ch) orelse return event;
                 c.lock();
-                if (ch.index < c.channels.len) c.channels[ch.index] = @as(u32, ch.generation) << 1 | 1;
+                if (ch.index < c.queues.len) c.queues[ch.index].tag = @as(u32, ch.generation) << 1 | 1;
                 // Channels open before `connected` is reported.
                 c.remote_max_message = p.remoteMaxMessageSize() orelse 0;
                 c.unlock();
@@ -582,7 +709,7 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
             },
             .channel_closed => |ch| {
                 c.lock();
-                if (ch.index < c.channels.len) c.channels[ch.index] = 0;
+                if (ch.index < c.queues.len) c.queues[ch.index].tag = 0;
                 c.unlock();
                 c.queue(.{ .len = 0, .channel = ch, .kind = .channel_closed }, "", "");
                 queued = true;
@@ -628,8 +755,7 @@ fn queue(c: *Connection, header: Header, first: []const u8, second: []const u8) 
 pub fn detach(c: *Connection) void {
     c.lock();
     c.runtime = null;
-    c.abandoned += c.outbound.countMessages();
-    c.outbound.consume(c.outbound.used);
+    c.dropQueuedLocked();
     if (c.close_reason == null) c.close_reason = .closed;
     c.ended = true;
     c.unlock();

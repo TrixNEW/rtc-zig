@@ -382,9 +382,95 @@ test "close gives up on a remote that stops reading" {
             else => return err,
         };
     }
-    try testing.expect(w.ca.stats().queued > 0);
+    try testing.expect(w.ca.stats().unacknowledged > 0);
     w.ca.close();
     const result = try drainUntilClosed(w.ca, 0, 60);
     try testing.expectEqual(rtc.Peer.CloseReason.closed, result.reason);
-    try testing.expect(w.ca.stats().abandoned > 0);
+}
+
+/// Reads everything `c` receives until `stop` is set.
+fn discard(c: *rtc.Connection, stop: *std.atomic.Value(bool)) !void {
+    while (!stop.load(.acquire)) {
+        const token = c.prepare();
+        while (c.receive()) |_| {}
+        try c.wait(token, .{ .duration = .{ .raw = .fromMilliseconds(20), .clock = .awake } });
+    }
+}
+
+test "a reliable backlog never blocks the unreliable channel" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    try waitOpen(w.ca, w.unreliable);
+    w.cb.pauseReceive();
+
+    var bulk: [4000]u8 = @splat(5);
+    var refused: usize = 0;
+    const until = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromMilliseconds(500));
+    while (std.Io.Timestamp.now(w.io(), .awake).nanoseconds < until.nanoseconds) {
+        w.ca.send(w.reliable, &bulk, true) catch |err| switch (err) {
+            error.WouldBlock => {
+                refused += 1;
+                try std.Io.sleep(w.io(), .fromMicroseconds(200), .awake);
+            },
+            else => return err,
+        };
+    }
+    try testing.expect(refused > 0);
+    try testing.expect(w.ca.bufferedAmountOf(w.reliable) > 0);
+    for (0..200) |_| try w.ca.send(w.unreliable, "movement", true);
+    try testing.expectEqual(@as(u64, 0), w.ca.stats().abandoned);
+}
+
+test "a blocked sender wakes once the remote acknowledges, with no other traffic" {
+    var w: World = undefined;
+    try w.init(.{ .send_queue = 64 * 1024 });
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    var stop: std.atomic.Value(bool) = .init(false);
+    const reader = try std.Thread.spawn(.{}, discard, .{ w.cb, &stop });
+    defer reader.join();
+    defer stop.store(true, .release);
+
+    var payload: [8000]u8 = @splat(9);
+    var rounds: usize = 0;
+    while (rounds < 5) {
+        const token = w.ca.prepare();
+        w.ca.send(w.reliable, &payload, true) catch |err| {
+            try testing.expectEqual(error.WouldBlock, err);
+            const start = std.Io.Timestamp.now(w.io(), .awake);
+            try w.ca.wait(token, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+            const waited = start.durationTo(std.Io.Timestamp.now(w.io(), .awake));
+            try testing.expect(waited.nanoseconds < 4 * std.time.ns_per_s);
+            rounds += 1;
+            continue;
+        };
+    }
+}
+
+test "batches no channel could ever hold, and the channel limit" {
+    var w: World = undefined;
+    try w.init(.{ .channel_limit = 16 * 1024 });
+    defer w.deinit();
+    try waitOpen(w.ca, w.reliable);
+    try waitOpen(w.ca, w.unreliable);
+    w.cb.pauseReceive();
+
+    const part: [6000]u8 = @splat(2);
+    try testing.expectError(error.MessageTooLarge, w.ca.sendBatch(w.reliable, &.{ &part, &part, &part }, true));
+    var accepted: u64 = 0;
+    const until = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(5));
+    while (true) {
+        try testing.expect(w.ca.bufferedAmountOf(w.reliable) <= 16 * 1024);
+        w.ca.sendBatch(w.reliable, &.{ &part, &part }, true) catch |err| {
+            try testing.expectEqual(error.WouldBlock, err);
+            break;
+        };
+        accepted += 2;
+        try testing.expect(std.Io.Timestamp.now(w.io(), .awake).nanoseconds < until.nanoseconds);
+    }
+    try w.ca.send(w.unreliable, &part, true);
+    try testing.expect(w.ca.stats().refused >= 1);
+    try testing.expectEqual(accepted + 1, w.ca.stats().accepted);
 }

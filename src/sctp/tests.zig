@@ -396,12 +396,44 @@ test "send buffer applies backpressure instead of dropping" {
             break;
         };
     }
-    try testing.expectEqual(@as(usize, 64), accepted);
-    try sim.runUntil(60_000, struct {
+    // A lone stream gets three quarters of the buffer, bookkeeping included.
+    const expected = Association.largestAdmissible(64 * 1024) / Association.sendCost(1024);
+    try testing.expectEqual(expected, accepted);
+    const Expected = struct {
+        var count: usize = undefined;
         fn f(s: *Sim) bool {
-            return s.b.received.items.len == 64;
+            return s.b.received.items.len == count;
         }
-    }.f);
+    };
+    Expected.count = expected;
+    try sim.runUntil(60_000, Expected.f);
+}
+
+test "a stream with a backlog leaves room for the others" {
+    var sim: Sim = undefined;
+    sim.init(31, .{}, .{ .send_buffer = 64 * 1024 });
+    defer sim.deinit();
+    try sim.connect();
+    var buffer: [1024]u8 = undefined;
+    while (true) sim.a.association.send(1, 53, &buffer, .{}) catch break;
+    // The busy stream is refused, but others still have a quarter between them.
+    var others: usize = 0;
+    while (true) : (others += 1) sim.a.association.send(3 + 2 * @as(u16, @intCast(others % 4)), 53, &buffer, .{}) catch break;
+    try testing.expect(others >= 4);
+    try testing.expect(sim.a.association.sendCharged() <= 64 * 1024);
+    // A message whose bookkeeping costs more than its payload is charged for both.
+    try testing.expect(Association.sendCost(1) > 64);
+}
+
+test "admission keeps a quarter free for streams with less queued" {
+    const limit = 1000;
+    try testing.expect(Association.admitsSend(limit, 0, 0, 750));
+    try testing.expect(!Association.admitsSend(limit, 0, 0, 751));
+    try testing.expect(!Association.admitsSend(limit, 700, 700, 100));
+    try testing.expect(Association.admitsSend(limit, 700, 0, 100));
+    try testing.expect(!Association.admitsSend(limit, 950, 0, 100));
+    try testing.expect(!Association.admitsSend(limit, 1001, 0, 0));
+    try testing.expectEqual(@as(usize, 750), Association.largestAdmissible(limit));
 }
 
 test "survives garbage with valid checksums" {

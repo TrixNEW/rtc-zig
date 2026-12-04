@@ -900,11 +900,29 @@ fn closeSlot(p: *Peer, index: u16) void {
 }
 
 pub fn send(p: *Peer, ch: Channel, data: []const u8, binary: bool) SendError!void {
+    return p.sendWith(ch, data, binary, false);
+}
+
+/// Like `send`, but skips the send-buffer check, for a caller that admitted
+/// the message against its own conservative view of the buffer.
+pub fn sendAdmitted(p: *Peer, ch: Channel, data: []const u8, binary: bool) error{ InvalidState, MessageTooLarge, OutOfMemory }!void {
+    return p.sendWith(ch, data, binary, true) catch |err| switch (err) {
+        error.WouldBlock => unreachable,
+        else => |e| e,
+    };
+}
+
+/// The largest message one channel can ever have accepted by `send`.
+pub fn largestSendable(p: *const Peer) usize {
+    return Association.largestAdmissible(p.config.sctp.send_buffer) -| Association.sendCost(0);
+}
+
+fn sendWith(p: *Peer, ch: Channel, data: []const u8, binary: bool, admitted: bool) SendError!void {
     const slot = p.slotOf(ch) orelse return error.InvalidState;
     if (slot.state != .open or p.state != .connected) return error.InvalidState;
     const limit = p.remote.max_message_size;
     if (limit != 0 and data.len > limit) return error.MessageTooLarge;
-    if (data.len > p.config.sctp.send_buffer) return error.MessageTooLarge;
+    if (!admitted and @max(data.len, 1) > p.largestSendable()) return error.MessageTooLarge;
 
     // SCTP cannot carry empty messages, so they travel as one zero byte (RFC 8831 section 6.6).
     const ppid = if (binary)
@@ -917,6 +935,7 @@ pub fn send(p: *Peer, ch: Channel, data: []const u8, binary: bool) SendError!voi
         .unordered = !slot.ordered and slot.acknowledged,
         .max_retransmits = slot.max_retransmits,
         .lifetime_ms = if (slot.max_lifetime_ms) |l| l else null,
+        .admitted = admitted,
     }) catch |err| return switch (err) {
         error.WouldBlock => {
             p.markDirty();
@@ -963,6 +982,33 @@ pub fn bufferedAmount(p: *Peer, ch: Channel) usize {
     const slot = p.slotOf(ch) orelse return 0;
     if (!p.has_association) return 0;
     return p.association.bufferedAmount(slot.stream orelse return 0);
+}
+
+pub const SendCharge = struct {
+    /// Against `sctp.send_buffer`, in `Association.sendCost` units.
+    charged: usize = 0,
+    /// Payload bytes not yet transmitted.
+    unsent: usize = 0,
+};
+
+/// The whole send buffer's charge; `unsent` is left zero.
+pub fn sendCharge(p: *const Peer) SendCharge {
+    if (!p.has_association) return .{};
+    return .{ .charged = p.association.sendCharged() };
+}
+
+/// The send-buffer charge of whichever channel holds slot `index`.
+pub fn channelSendCharge(p: *const Peer, index: usize) SendCharge {
+    if (!p.has_association or index >= p.channels.items.len) return .{};
+    const slot = &p.channels.items[index];
+    if (!slot.used) return .{};
+    const stream = slot.stream orelse return .{};
+    return .{ .charged = p.association.streamCharged(stream), .unsent = p.association.bufferedAmount(stream) };
+}
+
+/// Slots `channelSendCharge` may report on.
+pub fn channelSlots(p: *const Peer) usize {
+    return p.channels.items.len;
 }
 
 pub fn setBufferedAmountLowThreshold(p: *Peer, ch: Channel, threshold: usize) Allocator.Error!void {
