@@ -20,9 +20,10 @@ void rtc_mbedtls_free(void *pointer);
 #define MBEDTLS_AESNI_C
 #define MBEDTLS_AESCE_C
 #define MBEDTLS_GCM_C
-/* Set by build.zig when the target has AES and carry-less multiply
- * instructions; gcm.zig then takes over. */
-#if defined(RTC_FAST_GCM)
+/* Set by build.zig on x86_64, and on aarch64 targets with AES, where
+ * gcm.zig takes over, directly or through gcm_dispatch.zig. gcm_fallback.c
+ * builds Mbed TLS's own GCM for the dispatch. */
+#if defined(RTC_FAST_GCM) && !defined(RTC_GCM_FALLBACK)
 #define MBEDTLS_GCM_ALT
 #endif
 #define MBEDTLS_CHACHA20_C

@@ -58,7 +58,7 @@ the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
 | ICE | The transaction table is flushed globally rather than per pair | Low | |
 | ICE | Trickled candidates are not tied to an ICE generation | Low | A late candidate from before a restart can pair with the new credentials |
 | DTLS | Mbed TLS allocates through libc without a per-peer cap | Low | `rtc.dtls.nativeAllocatedBytes()` reports usage |
-| DTLS | AES-GCM uses Zig's implementation only when the build target has AES and carry-less multiply. Baseline builds use Mbed TLS's run-time AES-NI detection. | Low | See [CPU support](#cpu-support) |
+| DTLS | Generic aarch64 builds use Mbed TLS's AES-GCM, about 10% slower than Zig's. Outside Linux, Mbed TLS assumes the crypto extensions are present. | Low | See [CPU support](#cpu-support) |
 | SCTP | A reset of all streams (no stream list) emits no events | Low | WebRTC only resets named streams |
 | DCEP | Lifetimes over 65 535 ms are clamped | Low | `channel.Options.max_lifetime_ms` is `u16` |
 
@@ -80,7 +80,27 @@ reliable`, medians of 3). The same commit was built three ways:
 | --- | ---: | ---: | ---: |
 | Native CPU (Zig AES-GCM) | 161 | 164 | 164 |
 | `-Dcpu=native-aes-pclmul` (Mbed TLS AES-GCM, AES-NI detected at run time) | 147 | 141 | 144 |
-| `-Dcpu=baseline` | 131 | 134 | 133 |
+| `-Dcpu=baseline`, before run-time dispatch | 131 | 134 | 133 |
+| `-Dcpu=baseline` with run-time dispatch (separate run; native measured 151, 152, 159 alongside) | 157 | 153 | 156 |
+
+x86_64 builds whose target lacks AES-NI, PCLMULQDQ or AVX now detect them at
+run time. With them, they use Zig's AES-GCM, built separately for those
+instructions. Without them, they use Mbed TLS's AES-GCM, which uses AES-NI
+by itself where it exists. A `-Dcpu=baseline` binary ran its tests (8
+crypto, 94 stack) and an AES-GCM transfer under
+`qemu-x86_64 -cpu qemu64` (no AES-NI, no AVX) and `-cpu Westmere` (AES-NI
+without AVX). Outside the separately built AES-GCM, only Mbed TLS's
+run-time-detected AES-NI code uses those instructions (checked with
+`objdump`).
+
+Release builds:
+
+| Target | Flags | AES-GCM |
+| --- | --- | --- |
+| x86_64, distributed | `-Dcpu=baseline` (or `x86_64_v2`/`x86_64_v3`) | Picked at run time |
+| x86_64, one known machine | Native | Zig's, chosen at build time; the binary needs that CPU |
+| aarch64 macOS | Default (`apple_m1`) | Zig's |
+| aarch64 Linux or Windows, generic | `-Dcpu=baseline` | Mbed TLS's, with its own detection of the crypto extensions |
 
 ## Soak configurations
 

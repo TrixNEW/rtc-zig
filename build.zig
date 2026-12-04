@@ -16,6 +16,7 @@ pub fn build(b: *std.Build) void {
     rtc.addImport("mbedtls", mbedtls.bindings);
     rtc.linkLibrary(mbedtls.library);
     rtc.linkLibrary(mbedtls.crypto);
+    if (mbedtls.gcm_fast) |library| rtc.linkLibrary(library);
 
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc })).step);
@@ -84,18 +85,26 @@ fn executable(
 const Mbedtls = struct {
     library: *std.Build.Step.Compile,
     crypto: *std.Build.Step.Compile,
+    gcm_fast: ?*std.Build.Step.Compile,
     bindings: *std.Build.Module,
     crypto_tests: *std.Build.Module,
 };
 
-/// Whether Zig's AES-GCM, which is only fast with hardware AES and
-/// carry-less multiplication, should replace Mbed TLS's. Mbed TLS detects
-/// AES-NI at run time instead, which suits builds for a baseline CPU.
-fn hasFastGcm(target: std.Target) bool {
+/// Which AES-GCM Mbed TLS uses. Zig's is only fast with hardware AES and
+/// carry-less multiplication, and on x86_64 its AES-NI code also needs AVX.
+/// x86_64 targets without them pick at run time between Zig's, built for
+/// them, and Mbed TLS's, which detects AES-NI by itself.
+const Gcm = enum { mbedtls, zig, dispatch };
+
+const fast_gcm_features: []const std.Target.x86.Feature = &.{ .aes, .pclmul, .avx };
+
+fn gcmFor(target: std.Target) Gcm {
     return switch (target.cpu.arch) {
-        .x86_64 => target.cpu.has(.x86, .aes) and target.cpu.has(.x86, .pclmul),
-        .aarch64 => target.cpu.has(.aarch64, .aes),
-        else => false,
+        .x86_64 => for (fast_gcm_features) |feature| {
+            if (!target.cpu.has(.x86, feature)) break .dispatch;
+        } else .zig,
+        .aarch64 => if (target.cpu.has(.aarch64, .aes)) .zig else .mbedtls,
+        else => .mbedtls,
     };
 }
 
@@ -116,11 +125,15 @@ fn buildMbedtls(
         .link_libc = true,
         .sanitize_thread = sanitize_thread,
     });
-    const fast_gcm = hasFastGcm(target.result);
+    const gcm = gcmFor(target.result);
     module.addIncludePath(upstream.path("include"));
     module.addIncludePath(config);
     module.addCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
-    if (fast_gcm) module.addCMacro("RTC_FAST_GCM", "1");
+    if (gcm != .mbedtls) module.addCMacro("RTC_FAST_GCM", "1");
+    if (gcm == .dispatch) {
+        module.addIncludePath(upstream.path("library"));
+        module.addCSourceFile(.{ .file = b.path("src/dtls/gcm_fallback.c"), .flags = &.{ "-std=c11", "-fno-sanitize=undefined" } });
+    }
     module.addCSourceFiles(.{
         .root = upstream.path("library"),
         .files = &mbedtls_sources,
@@ -142,11 +155,30 @@ fn buildMbedtls(
     translate.addIncludePath(upstream.path("include"));
     translate.addIncludePath(config);
     translate.defineCMacro("MBEDTLS_CONFIG_FILE", "\"rtc_mbedtls_config.h\"");
-    if (fast_gcm) translate.defineCMacro("RTC_FAST_GCM", "1");
+    if (gcm != .mbedtls) translate.defineCMacro("RTC_FAST_GCM", "1");
 
     const bindings = translate.createModule();
     const options = b.addOptions();
-    options.addOption(bool, "fast_gcm", fast_gcm);
+    options.addOption(bool, "fast_gcm", gcm == .zig);
+    options.addOption(bool, "gcm_dispatch", gcm == .dispatch);
+
+    var gcm_fast: ?*std.Build.Step.Compile = null;
+    if (gcm == .dispatch) {
+        var query = target.query;
+        query.cpu_features_add.addFeatureSet(std.Target.x86.featureSet(fast_gcm_features));
+        const fast_target = b.resolveTargetQuery(query);
+        const fast = b.createModule(.{
+            .root_source_file = b.path("src/dtls/gcm_fast.zig"),
+            .target = fast_target,
+            .optimize = crypto_optimize,
+            .link_libc = true,
+            .sanitize_thread = sanitize_thread,
+        });
+        fast.addImport("mbedtls", b.createModule(.{ .root_source_file = translate.getOutput(), .target = fast_target, .optimize = optimize }));
+        // compiler_rt stays out, so the final link never takes AVX code from here for the whole program.
+        gcm_fast = b.addLibrary(.{ .name = "rtc-gcm-fast", .root_module = fast, .linkage = .static });
+        gcm_fast.?.bundle_compiler_rt = false;
+    }
 
     // What the config's *_ALT macros take out of Mbed TLS.
     const crypto = b.createModule(.{
@@ -170,8 +202,9 @@ fn buildMbedtls(
     crypto_tests.addImport("mbedtls", bindings);
     crypto_tests.addOptions("options", options);
     crypto_tests.linkLibrary(library);
+    if (gcm_fast) |fast| crypto_tests.linkLibrary(fast);
 
-    return .{ .library = library, .crypto = crypto_library, .bindings = bindings, .crypto_tests = crypto_tests };
+    return .{ .library = library, .crypto = crypto_library, .gcm_fast = gcm_fast, .bindings = bindings, .crypto_tests = crypto_tests };
 }
 
 const mbedtls_sources = [_][]const u8{
