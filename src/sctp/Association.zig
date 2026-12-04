@@ -640,7 +640,8 @@ fn afterAck(a: *Association) void {
 }
 
 fn handleForwardTsn(a: *Association, c: chunk.Chunk) Allocator.Error!void {
-    if (!a.isEstablished()) return;
+    // Data still arrives after our SHUTDOWN, and so must the TSNs it skips.
+    if (!a.isEstablished() and a.state != .shutdown_sent) return;
     // I-FORWARD-TSN, when negotiated, replaces FORWARD-TSN; the other kind is
     // a violation (RFC 8260 section 2.3.1).
     const iforward = a.interleaving and a.forward_tsn;

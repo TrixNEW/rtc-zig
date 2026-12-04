@@ -1019,6 +1019,19 @@ test "both requests in a RE-CONFIG chunk are answered, again when retransmitted"
     try testing.expectEqual([2]u32{ seq +% 1, denied }, responses[1]);
 }
 
+test "a FORWARD-TSN still moves the receiver on after our SHUTDOWN" {
+    var p: Pair = undefined;
+    try p.init(48, .{ .interleaving = false });
+    defer p.deinit();
+    p.a.shutdown();
+    try testing.expectEqual(.shutdown_sent, p.a.state);
+    const cum = p.a.receiver.?.cumulative_tsn;
+    var forward: [4]u8 = undefined;
+    std.mem.writeInt(u32, &forward, cum +% 1, .big);
+    try injectChunk(&p.a, ms, .forward_tsn, &forward);
+    try testing.expectEqual(cum +% 1, p.a.receiver.?.cumulative_tsn);
+}
+
 fn injectSack(to: *Association, now: u64, cum: u32, gaps: []const [2]u16) !void {
     var value: [12 + 4 * 8]u8 = undefined;
     std.mem.writeInt(u32, value[0..4], cum, .big);
