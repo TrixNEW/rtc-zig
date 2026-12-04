@@ -1,0 +1,108 @@
+# Production readiness
+
+The state of rtc-zig as a replacement for libdatachannel under nethernet-zig
+(Bifrost, Quark v6). This covers the audit and hardening pass that began at
+commit a3fd092.
+
+## Classification
+
+**Not ready for production with Minecraft Bedrock.** The protocol stack
+interoperates with Pion and Chromium, passes its test, fuzz and simulation
+suites, and has no known open defects above medium severity. Production use
+is still blocked by checks that were not run:
+
+1. **Vanilla Bedrock clients (release blocker).** No vanilla client has
+   connected through rtc-zig. Chromium (libwebrtc) is the closest proxy and
+   passes, but neither Bedrock's own configuration nor NetherNet signaling has
+   been exercised.
+2. **nethernet-zig adapter.** nethernet-zig still calls libdatachannel. The
+   mapping is in [nethernet.md](nethernet.md); the adapter is not written.
+3. **Hosted CI.** `.github/workflows/ci.yml` has never run on a hosted runner.
+4. **Platforms.** Tested on Windows 11 and Linux (WSL2) on x86_64 only. macOS,
+   ARM64, and multi-core Windows servers are untested.
+5. **Long soaks.** The longest soak is 60 minutes. The 8-hour and 24-hour
+   runs below have not been done.
+6. **Cross-machine runs.** Every network test used loopback or the in-process
+   simulator.
+
+## Changes in this pass
+
+| Commit | Area | Change |
+| --- | --- | --- |
+| a431f02 | DCEP | OPEN and ACK bypass the send-buffer limit, so a channel opens even while the buffer is full |
+| 36b0199 | SCTP, Connection | Per-channel fair-share admission: one stream may hold at most three quarters of `send_buffer`, so a reliable backlog never blocks the unreliable channel. `Connection` admits each channel against the same rule, so no message waits in its ring behind another channel's. |
+| 85d5c09 | ICE | The controlled side follows a remote whose NAT rebinds, once the old path has been quiet for 2.5 s. Consent checks from the controlling side carry USE-CANDIDATE. |
+| eb7d425 | DTLS | ECDHE secrets and ECDSA temporaries are wiped |
+| 267ff26 | DTLS | RSA peer keys over 4096 bits, or with exponents over 32 bits, are refused before any signature check. Local keys must be EC. |
+| 0348364 | SCTP | Replayed COOKIE ECHOs are ignored after setup. A FORWARD-TSN that completes a deferred reset finishes it. Unread reset events are bounded. |
+| c2423d8 | SCTP | Abandoning many partially reliable messages is linear, not quadratic |
+| c0130ed | SCTP | An abandoned, partly sent message gets one placeholder TSN, so the receiver always learns to drop its partial message. Before, the receiver could hold that partial message forever. |
+| b1d8869, e3fffba | SCTP | A SACK that no longer reports a gap counts one miss instead of retransmitting at once (RFC 9260 section 6.2.1). SHUTDOWN's cumulative TSN no longer counts as reneging. |
+| 4bfd8aa | SCTP | Both requests in one RE-CONFIG chunk are answered, the last two answers are kept for retransmissions, and an out-of-sequence request cannot overwrite them |
+| b3fd077 | SCTP | FORWARD-TSN is accepted in SHUTDOWN-SENT, as DATA is |
+| 18110e1 | DCEP | An OPEN that cannot become a channel resets its stream instead of being ignored |
+| e9de0f2 | SCTP | A failed allocation no longer drops pending stream resets |
+| 7c40cbb | TURN, ICE | 438 Stale Nonce retries are bounded, long realms and nonces fit the request buffer, and one relay's errors no longer stop the ICE checks and consent of the whole agent |
+
+Each behavior change has a regression test that fails without it, except
+the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
+
+## Open issues
+
+| Area | Issue | Severity | Notes |
+| --- | --- | --- | --- |
+| ICE-lite | A peer-reflexive request can move the path once after a restart | Medium, only with `ice.lite` | NetherNet does not use lite. Already documented in [protocol.md](protocol.md). |
+| DTLS, ICE-lite | Without HelloVerifyRequest the server role can reflect handshakes to unverified addresses | Medium, only with `ice.lite` | Full ICE verifies the address before DTLS |
+| ICE | Remote candidates are not filtered for IPv4-mapped IPv6 or our own addresses | Low | Private and loopback addresses must stay allowed for LAN play |
+| ICE | 487 role-conflict retries are not paced | Low | |
+| ICE | The transaction table is flushed globally rather than per pair | Low | |
+| ICE | Trickled candidates are not tied to an ICE generation | Low | A late candidate from before a restart can pair with the new credentials |
+| DTLS | Mbed TLS allocates through libc without a per-peer cap | Low | `rtc.dtls.nativeAllocatedBytes()` reports usage |
+| DTLS | AES-GCM uses Zig's implementation only when the build target has AES and carry-less multiply. Baseline builds use Mbed TLS's run-time AES-NI detection. | Low | See [CPU support](#cpu-support) |
+| SCTP | A reset of all streams (no stream list) emits no events | Low | WebRTC only resets named streams |
+| DCEP | Lifetimes over 65 535 ms are clamped | Low | `channel.Options.max_lifetime_ms` is `u16` |
+
+## Verification
+
+| Check | Result |
+| --- | --- |
+| `zig build test` (Debug, Windows 11) | Passing, including every new regression test |
+| `zig build interop`, Pion webrtc v4.2.26 | 4/4: both roles, with and without interleaving |
+| `zig build interop`, Chromium (`peer.mjs`) | 4/4 without the interleaving field trial, 4/4 with it |
+| libdatachannel interop | Not re-run in this pass |
+
+## CPU support
+
+Measured on a Ryzen 5 5500 (WSL2, ReleaseFast, `throughput <size> 5
+reliable`, medians of 3). The same commit was built three ways:
+
+| Build | 1 KiB (MiB/s) | 64 KiB (MiB/s) | 256 KiB (MiB/s) |
+| --- | ---: | ---: | ---: |
+| Native CPU (Zig AES-GCM) | 161 | 164 | 164 |
+| `-Dcpu=native-aes-pclmul` (Mbed TLS AES-GCM, AES-NI detected at run time) | 147 | 141 | 144 |
+| `-Dcpu=baseline` | 131 | 134 | 133 |
+
+## Soak configurations
+
+`rtc-bench soak <seconds> <connections>` (see
+[benchmarks](../benchmarks/README.md)) keeps the connections busy with
+reliable and unreliable traffic, replaces one every second, and checks every
+reliable message. On Linux with a ReleaseFast build:
+
+| Duration | Command | Status |
+| --- | --- | --- |
+| 1 hour | `rtc-bench soak 3600 50` | Done earlier: 60 min, no loss, reordering or failures |
+| 8 hours | `rtc-bench soak 28800 50` | Not run |
+| 24 hours | `rtc-bench soak 86400 200` | Not run |
+
+## External verification still required
+
+- Vanilla Bedrock clients on Windows, Xbox, mobile and console, through
+  NetherNet signaling and Microsoft's TURN relays.
+- nethernet-zig built on rtc-zig, run through its own tests and a Bifrost
+  and Quark deployment.
+- The CI workflow on hosted Windows, Linux and macOS runners.
+- ARM64 (Linux and macOS) and a many-core Windows server.
+- Cross-machine runs over real networks, with netem loss, delay and
+  reordering.
+- The 8-hour and 24-hour soaks.

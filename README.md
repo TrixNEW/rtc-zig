@@ -90,7 +90,9 @@ are in [docs/protocol.md](docs/protocol.md). The main ones:
 - DTLS 1.2 only, on Mbed TLS, whose allocations go through libc.
 - Several cores on one port (`Runtime.initShards`) need Linux.
 - Not yet tested against vanilla Minecraft Bedrock clients, on macOS, or in
-  production, and the CI workflow has not run on a hosted runner.
+  production, and the CI workflow has not run on a hosted runner. See
+  [docs/readiness.md](docs/readiness.md) and, for the libdatachannel API that
+  nethernet-zig uses, [docs/nethernet.md](docs/nethernet.md).
 
 ## License
 
