@@ -865,7 +865,11 @@ fn startPendingResets(a: *Association) void {
     if (a.request != null or a.pending_resets.items.len == 0 or !a.isEstablished()) return;
     const sender = &a.sender.?;
 
-    var streams: std.ArrayList(u16) = .empty;
+    var ready: usize = 0;
+    for (a.pending_resets.items) |id| ready += @intFromBool(!sender.hasQueued(id));
+    if (ready == 0) return;
+    // Reserved up front, so a failure leaves every reset pending.
+    var streams: std.ArrayList(u16) = std.ArrayList(u16).initCapacity(a.allocator, @min(ready, 64)) catch return;
     var i: usize = 0;
     while (i < a.pending_resets.items.len) {
         const id = a.pending_resets.items[i];
@@ -873,10 +877,9 @@ fn startPendingResets(a: *Association) void {
             i += 1;
             continue;
         }
-        streams.append(a.allocator, id) catch return;
+        streams.appendAssumeCapacity(id);
         _ = a.pending_resets.swapRemove(i);
     }
-    if (streams.items.len == 0) return;
     a.request = .{ .seq = a.next_request_seq, .last_tsn = sender.next_tsn -% 1, .streams = streams };
 }
 
