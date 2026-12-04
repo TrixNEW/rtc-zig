@@ -241,6 +241,9 @@ pub const Sack = struct {
     a_rwnd: u32,
     gaps: []const u8,
     duplicates: u16,
+    /// False for the cumulative TSN a SHUTDOWN carries, which says nothing
+    /// about gaps (RFC 9260 section 9.2).
+    reports_gaps: bool = true,
 
     pub fn parse(chunk: Chunk) ParseError!Sack {
         const v = chunk.value;

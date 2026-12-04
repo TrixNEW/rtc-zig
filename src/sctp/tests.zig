@@ -974,6 +974,33 @@ fn injectSack(to: *Association, now: u64, cum: u32, gaps: []const [2]u16) !void 
     try injectChunk(to, now, .sack, value[0 .. 12 + gaps.len * 4]);
 }
 
+test "a SACK overtaken by a newer one, or a SHUTDOWN, retransmits nothing at once" {
+    var p: Pair = undefined;
+    try p.init(45, .{});
+    defer p.deinit();
+    var buffer: [mtu]u8 = undefined;
+    for (0..4) |_| try p.a.send(1, 53, "x", .{});
+    while (p.a.pollPacket(1, &buffer)) |_| {}
+    const sender = &p.a.sender.?;
+    const cum = sender.cumulative_ack;
+    const flight = sender.flight_size;
+
+    try injectSack(&p.a, 2, cum, &.{.{ 2, 3 }});
+    try testing.expectEqual(2, sender.gap_acked);
+    try injectSack(&p.a, 3, cum, &.{});
+    try testing.expectEqual(0, sender.retransmits);
+    try testing.expectEqual(0, sender.gap_acked);
+    try testing.expectEqual(flight, sender.flight_size);
+    try testing.expect(sender.t3_at != null);
+
+    try injectSack(&p.a, 4, cum, &.{.{ 2, 3 }});
+    var shutdown: [4]u8 = undefined;
+    std.mem.writeInt(u32, &shutdown, cum, .big);
+    try injectChunk(&p.a, 5, .shutdown, &shutdown);
+    try testing.expectEqual(2, sender.gap_acked);
+    try testing.expectEqual(0, sender.retransmits);
+}
+
 test "abandoning a message cut short frees what the receiver holds of it" {
     for ([_]bool{ true, false }) |interleaving| {
         var p: Pair = undefined;

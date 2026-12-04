@@ -524,8 +524,9 @@ pub const Sender = struct {
         // was sent are ignored rather than trusted.
         var gap_index: usize = 0;
         var i: usize = 0;
+        var reneged = false;
         // With no gap blocks and nothing gap-acked before, nothing changes.
-        if (sack.gapCount() == 0 and s.gap_acked == 0) i = s.outstanding.len;
+        if (!sack.reports_gaps or (sack.gapCount() == 0 and s.gap_acked == 0)) i = s.outstanding.len;
         while (i < s.outstanding.len) : (i += 1) {
             const o = s.outstanding.atPtr(i);
             const offset = o.tsn -% cum;
@@ -548,8 +549,13 @@ pub const Sender = struct {
                     s.setState(o, .gap_acked);
                 }
             } else if (o.state == .gap_acked) {
-                // The receiver reneged; the chunk must be sent again.
-                s.setState(o, .retransmit);
+                // The receiver reneged, or this SACK was overtaken by a newer
+                // one: count a miss and let fast retransmit or T3 recover it
+                // (RFC 9260 section 6.2.1).
+                s.setState(o, .in_flight);
+                s.flight_size += o.len;
+                o.misses += 1;
+                reneged = true;
             }
         }
 
@@ -574,6 +580,7 @@ pub const Sender = struct {
         s.peer_rwnd = @as(usize, sack.a_rwnd) -| s.flight_size;
         s.advertised_rwnd = sack.a_rwnd;
         if (cum_advanced) s.restartT3(now) else if (s.outstanding.len == 0) s.t3_at = null;
+        if (reneged) s.startT3(now);
 
         s.updateAdvancedAck();
         return acked_bytes > 0;

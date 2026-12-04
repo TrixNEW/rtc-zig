@@ -675,13 +675,15 @@ fn handleHeartbeatAck(a: *Association, c: chunk.Chunk) void {
 fn handleShutdown(a: *Association, c: chunk.Chunk) void {
     if (c.value.len < 4) return;
     if (a.sender) |*sender| {
-        var sack: [12]u8 = @splat(0);
-        @memcpy(sack[0..4], c.value[0..4]);
-        // The window is unknown here; keep the one the last SACK reported.
-        const window: u32 = @intCast(@min(sender.peer_rwnd + sender.flight_size, std.math.maxInt(u32)));
-        std.mem.writeInt(u32, sack[4..8], window, .big);
-        const parsed = chunk.Sack.parse(.{ .type = .sack, .flags = 0, .value = &sack }) catch return;
-        _ = sender.onSack(a.now, &parsed) catch return a.protocolError();
+        const sack: chunk.Sack = .{
+            .cumulative_tsn = std.mem.readInt(u32, c.value[0..4], .big),
+            // The window is unknown here; keep the one the last SACK reported.
+            .a_rwnd = @intCast(@min(sender.peer_rwnd + sender.flight_size, std.math.maxInt(u32))),
+            .gaps = &.{},
+            .duplicates = 0,
+            .reports_gaps = false,
+        };
+        _ = sender.onSack(a.now, &sack) catch return a.protocolError();
     }
     switch (a.state) {
         .established, .shutdown_pending, .shutdown_received => {
