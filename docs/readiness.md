@@ -58,7 +58,7 @@ the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
 | ICE | The transaction table is flushed globally rather than per pair | Low | |
 | ICE | Trickled candidates are not tied to an ICE generation | Low | A late candidate from before a restart can pair with the new credentials |
 | DTLS | Mbed TLS allocates through libc without a per-peer cap | Low | `rtc.dtls.nativeAllocatedBytes()` reports usage |
-| DTLS | Generic aarch64 builds use Mbed TLS's AES-GCM, about 10% slower than Zig's. Outside Linux, Mbed TLS assumes the crypto extensions are present. | Low | See [CPU support](#cpu-support) |
+| DTLS | Generic aarch64 builds use Mbed TLS's AES-GCM, which costs 9-14% of bulk throughput on x86_64 and was not measured on aarch64. Outside Linux, Mbed TLS assumes the crypto extensions are present. | Low | See [CPU support](#cpu-support) |
 | SCTP | A reset of all streams (no stream list) emits no events | Low | WebRTC only resets named streams |
 | DCEP | Lifetimes over 65 535 ms are clamped | Low | `channel.Options.max_lifetime_ms` is `u16` |
 
