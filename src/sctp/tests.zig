@@ -974,6 +974,27 @@ fn injectSack(to: *Association, now: u64, cum: u32, gaps: []const [2]u16) !void 
     try injectChunk(to, now, .sack, value[0 .. 12 + gaps.len * 4]);
 }
 
+test "abandoning a message cut short frees what the receiver holds of it" {
+    for ([_]bool{ true, false }) |interleaving| {
+        var p: Pair = undefined;
+        try p.init(46, .{ .interleaving = interleaving });
+        defer p.deinit();
+        var buffer: [mtu]u8 = undefined;
+        const big: [32 * 1024]u8 = @splat(7);
+        try p.a.send(1, 53, &big, .{ .max_retransmits = 0 });
+        // b gets the first chunks but its SACKs are lost, so T3 abandons them
+        // although b holds every chunk that was sent.
+        while (p.a.pollPacket(1, &buffer)) |packet| try p.b.handlePacket(1, packet);
+        try testing.expect(p.b.receiver.?.held > 0);
+        while (p.b.pollPacket(1, &buffer)) |_| {}
+        const later = 10_000 * ms;
+        p.a.handleTimeout(later);
+        try p.exchange(later);
+        try testing.expectEqual(0, p.b.receiver.?.held);
+        try testing.expectEqual(0, p.b.receiver.?.partials.count());
+    }
+}
+
 test "abandoning many partially reliable messages at once stays linear" {
     var p: Pair = undefined;
     try p.init(44, .{ .interleaving = false });

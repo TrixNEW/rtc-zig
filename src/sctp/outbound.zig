@@ -685,10 +685,28 @@ pub const Sender = struct {
             if (s.rtt_tsn == o.tsn) s.rtt_tsn = null;
         }
         if (!m.fullySent()) {
-            // The rest never gets a TSN; the receiver discards the partial message.
+            // The rest is never sent. One abandoned TSN stands in for it, so a
+            // FORWARD-TSN naming the message always follows, even once the
+            // receiver holds every chunk that was sent.
+            const rest: Outstanding = .{
+                .tsn = s.next_tsn,
+                .message = m,
+                .offset = m.sent,
+                .fsn = m.next_fsn,
+                .len = 0,
+                .flags = .{ .begin = false, .end = true, .unordered = m.options.unordered },
+                .sent_at = 0,
+                .state = .abandoned,
+            };
             s.dropUnsent(m);
             m.sent = @intCast(m.data.len);
             s.finishCurrent(m);
+            // ponytail: without memory the receiver keeps the partial message until a reset.
+            if (s.outstanding.ensureUnusedCapacity(s.allocator, 1)) {
+                s.outstanding.pushBackAssumeCapacity(rest);
+                s.next_tsn +%= 1;
+                m.chunks += 1;
+            } else |_| {}
         }
         s.updateAdvancedAck();
     }
