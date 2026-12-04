@@ -677,6 +677,34 @@ test "a channel opens even while the send buffer is full" {
     try testing.expectEqualStrings("late", n.b.peer.channelInfo(n.b.opened.items[2]).?.label);
 }
 
+test "an OPEN the remote cannot have its channel for is refused with a stream reset" {
+    var n: Network = undefined;
+    try n.init(23, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 2;
+        }
+    }.f);
+
+    // A label past what is accepted, on a free stream of the opener's parity.
+    var open: [12 + 2000]u8 = @splat('x');
+    @memcpy(open[0..12], &[_]u8{ 0x03, 0, 0, 0, 0, 0, 0, 0, 0x07, 0xd0, 0, 0 });
+    const stream = n.a.peer.channelInfo(channels[0]).?.stream.? + 20;
+    try n.a.peer.association.send(stream, 50, &open, .{ .admitted = true });
+    const Reset = struct {
+        var seq: u32 = 0;
+        fn done(net: *Network) bool {
+            return net.b.peer.association.next_request_seq != seq;
+        }
+    };
+    Reset.seq = n.b.peer.association.next_request_seq;
+    try n.runUntil(10_000, Reset.done);
+    try testing.expectEqual(2, n.b.opened.items.len);
+}
+
 test "the controlled side follows the remote to its new address when its NAT rebinds" {
     var n: Network = undefined;
     try n.init(22, .{ .certificate = undefined, .seed = undefined });

@@ -825,26 +825,26 @@ fn handleDcep(p: *Peer, stream: u16, data: []const u8) void {
         p.channels.items[index].acknowledged = true;
         return;
     }
-    const open = channel.parseOpen(data) catch return;
-
-    // The remote must use its own parity and a free stream; otherwise no ACK (RFC 8832 section 6).
+    // A stream in use carries one of our channels, which a stray OPEN must not close.
+    if (p.streams.contains(stream)) return;
+    // The remote must use its own parity (RFC 8832 section 6); a stream we
+    // cannot send on can be neither acknowledged nor reset.
     const remote_parity: u16 = if (p.dtls_role.? == .client) 1 else 0;
-    if (stream % 2 != remote_parity or p.streams.contains(stream)) return;
-
-    const index = p.freeSlotIndex() orelse {
-        p.association.resetStream(stream) catch {};
-        return;
-    };
-    p.streams.ensureTotalCapacity(p.allocator, p.channels.items.len + 1) catch return;
-    const label = p.allocator.dupe(u8, open.label) catch return;
+    if (stream % 2 != remote_parity or stream >= p.association.outbound_streams) return;
+    // The remote treats its channel as open once the OPEN is queued, so a
+    // refusal resets the stream rather than leaving it silently unread.
+    const open = channel.parseOpen(data) catch return p.refuseChannel(stream);
+    const index = p.freeSlotIndex() orelse return p.refuseChannel(stream);
+    p.streams.ensureTotalCapacity(p.allocator, p.channels.items.len + 1) catch return p.refuseChannel(stream);
+    const label = p.allocator.dupe(u8, open.label) catch return p.refuseChannel(stream);
     const protocol = p.allocator.dupe(u8, open.protocol) catch {
         p.allocator.free(label);
-        return;
+        return p.refuseChannel(stream);
     };
     if (index == p.channels.items.len) p.channels.append(p.allocator, .{}) catch {
         p.allocator.free(label);
         p.allocator.free(protocol);
-        return;
+        return p.refuseChannel(stream);
     };
     const slot = &p.channels.items[index];
     slot.* = .{
@@ -863,6 +863,10 @@ fn handleDcep(p: *Peer, stream: u16, data: []const u8) void {
     p.streams.putAssumeCapacity(stream, index);
     p.association.send(stream, channel.ppid.dcep, &channel.ack, .{ .admitted = true }) catch {};
     p.emit(.{ .channel_open = p.handleOf(index) });
+}
+
+fn refuseChannel(p: *Peer, stream: u16) void {
+    p.association.resetStream(stream) catch {};
 }
 
 fn handleIncomingReset(p: *Peer, stream: u16) void {
