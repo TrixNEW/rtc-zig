@@ -783,8 +783,9 @@ fn openChannels(p: *Peer) void {
                 .priority = slot.priority,
             };
             const open = channel.encodeOpen(&options, &buffer) catch unreachable;
-            // DCEP messages are always ordered and reliable (RFC 8832 section 6).
-            p.association.send(stream, channel.ppid.dcep, open, .{}) catch {
+            // DCEP messages are always ordered and reliable (RFC 8832 section 6),
+            // and never refused for a full send buffer.
+            p.association.send(stream, channel.ppid.dcep, open, .{ .admitted = true }) catch {
                 p.closeSlot(@intCast(i));
                 continue;
             };
@@ -860,7 +861,7 @@ fn handleDcep(p: *Peer, stream: u16, data: []const u8) void {
         .acknowledged = true,
     };
     p.streams.putAssumeCapacity(stream, index);
-    p.association.send(stream, channel.ppid.dcep, &channel.ack, .{}) catch {};
+    p.association.send(stream, channel.ppid.dcep, &channel.ack, .{ .admitted = true }) catch {};
     p.emit(.{ .channel_open = p.handleOf(index) });
 }
 

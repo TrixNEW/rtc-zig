@@ -650,3 +650,29 @@ test "repeated pause and resume under traffic loses and reorders nothing" {
     try n.runUntil(300_000, Done.f);
     try expectSequenced(n.b.messages.items, 1500, total);
 }
+
+test "a channel opens even while the send buffer is full" {
+    var n: Network = undefined;
+    try n.init(21, .{ .certificate = undefined, .seed = undefined, .sctp = .{ .send_buffer = 32 * 1024 } });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 2 and net.a.opened.items.len == 2;
+        }
+    }.f);
+
+    const chunk: [1000]u8 = @splat(7);
+    for ([_]usize{ 1000, 1 }) |size| while (true) n.a.peer.send(channels[0], chunk[0..size], true) catch |err| {
+        try testing.expectEqual(error.WouldBlock, err);
+        break;
+    };
+    _ = try n.a.peer.createChannel(.{ .label = "late" });
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 3 and net.a.opened.items.len == 3;
+        }
+    }.f);
+    try testing.expectEqualStrings("late", n.b.peer.channelInfo(n.b.opened.items[2]).?.label);
+}

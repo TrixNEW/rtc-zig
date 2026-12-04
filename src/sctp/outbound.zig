@@ -21,6 +21,10 @@ pub const Options = struct {
     max_retransmits: ?u16 = null,
     /// Abandon once this much time has passed since `send`.
     lifetime_ms: ?u32 = null,
+    /// Skips the `limit` check, for DCEP messages, which the channel count
+    /// bounds, and messages the caller already admitted against its own view
+    /// of the buffer.
+    admitted: bool = false,
 };
 
 pub const Timing = struct {
@@ -191,7 +195,7 @@ pub const Sender = struct {
     /// than ever dropping a message silently.
     pub fn enqueue(s: *Sender, now: u64, id: u16, ppid: u32, data: []const u8, options: Options) error{ WouldBlock, OutOfMemory }!void {
         std.debug.assert(data.len > 0);
-        if (s.held + data.len > s.limit) return error.WouldBlock;
+        if (!options.admitted and s.held + data.len > s.limit) return error.WouldBlock;
 
         const entry = try s.streams.getOrPut(s.allocator, id);
         if (!entry.found_existing) entry.value_ptr.* = .{};
