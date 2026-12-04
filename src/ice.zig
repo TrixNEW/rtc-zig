@@ -89,6 +89,9 @@ const max_check_attempts = 7;
 const max_gather_attempts = 4;
 /// How long the controlling agent waits for a better pair before nominating.
 const nomination_wait_ms = 100;
+/// A pair heard from less recently than this is taken to have stopped
+/// working, as browsers judge a connection no longer receiving.
+const quiet_ms = 2500;
 /// Peer-reflexive candidates learned from requests. Each one earns a
 /// triggered check to an address nobody vouched for, so they stay few.
 const max_peer_reflexive = 4;
@@ -130,6 +133,8 @@ const Pair = struct {
     role: Role = .controlling,
     transaction: stun.TransactionId = undefined,
     retransmit_at: u64 = 0,
+    /// Last authenticated request or response on this pair.
+    heard_at: u64 = 0,
 };
 
 const Gather = struct {
@@ -615,6 +620,7 @@ pub const Agent = struct {
         try a.addPair(base, remote);
         const index = a.findPair(base, remote) orelse return;
         const pair = &a.pairs.items[index];
+        pair.heard_at = now;
 
         if (a.config.lite) {
             // A lite agent never checks, so the first authenticated request
@@ -729,6 +735,7 @@ pub const Agent = struct {
             const index = a.selected orelse return;
             const p = a.pairs.items[index];
             if (m.class != .success or p.base != base or !a.remote.items[p.remote].address.eql(&from)) return;
+            a.pairs.items[index].heard_at = now;
             a.refreshConsent(now);
             return;
         }
@@ -761,6 +768,7 @@ pub const Agent = struct {
         }
 
         pair.state = .succeeded;
+        pair.heard_at = now;
         a.last_response = now;
         const sent_nomination = pair.nominate;
         if (a.role == .controlling) {
@@ -832,13 +840,16 @@ pub const Agent = struct {
     fn select(a: *Agent, now: u64, index: u16) void {
         if (a.selected) |current| {
             const p = a.pairs.items[current];
-            // A nominated pair only gives way to a better nominated pair.
+            // A nominated pair only gives way to a better nominated pair, or
+            // to one the remote nominates after the current one went quiet:
+            // a remote whose NAT rebinds keeps checking from a new address
+            // that pairs at no higher priority, and the old path is dead.
             if (current == index) {
                 a.setState(.connected);
                 return;
             }
             if (p.nominated and !a.pairs.items[index].nominated) return;
-            if (p.nominated and p.priority >= a.pairs.items[index].priority) return;
+            if (p.nominated and p.priority >= a.pairs.items[index].priority and now -| p.heard_at <= quiet_ms * ms) return;
         }
         a.selected = index;
         a.refreshConsent(now);
@@ -1026,7 +1037,9 @@ pub const Agent = struct {
         const p = a.pairs.items[a.selected.?];
         a.consent_transactions[1] = a.consent_transactions[0];
         a.newTransaction(&a.consent_transactions[0]);
-        try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, false, outbox);
+        // Keeping the nomination on the selected pair's checks, as browsers
+        // do, lets the controlled side follow us if our NAT rebinds.
+        try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, p.nominated, outbox);
     }
 
     pub fn close(a: *Agent, outbox: *net.Outbox) void {

@@ -676,3 +676,32 @@ test "a channel opens even while the send buffer is full" {
     }.f);
     try testing.expectEqualStrings("late", n.b.peer.channelInfo(n.b.opened.items[2]).?.label);
 }
+
+test "the controlled side follows the remote to its new address when its NAT rebinds" {
+    var n: Network = undefined;
+    try n.init(22, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.opened.items.len == 2;
+        }
+    }.f);
+
+    // The offerer's NAT gives it a new port; what goes to the old one is lost.
+    n.a.address = try rtc.IpAddress.parse("10.0.0.1", 40001);
+    try n.a.peer.send(channels[0], "after", false);
+    try n.runUntil(15_000, struct {
+        fn f(net: *Network) bool {
+            return net.b.messages.items.len == 1;
+        }
+    }.f);
+    try n.b.peer.send(n.b.opened.items[0], "reply", false);
+    try n.runUntil(15_000, struct {
+        fn f(net: *Network) bool {
+            return net.a.messages.items.len == 1;
+        }
+    }.f);
+    try testing.expect(n.b.peer.stats().selected_remote.?.eql(&n.a.address));
+}
