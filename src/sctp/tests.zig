@@ -961,6 +961,64 @@ test "stream resets wait while too many are unread, and only name real streams" 
     try testing.expectEqual(@as(usize, 1), Pair.count(&p.b, .incoming_reset));
 }
 
+/// The RE-CONFIG responses in the packets `from` sends next, as sequence
+/// number and result.
+fn reconfigResponses(from: *Association, now: u64, out: [][2]u32) !usize {
+    var buffer: [mtu]u8 = undefined;
+    var n: usize = 0;
+    while (from.pollPacket(now, &buffer)) |packet| {
+        var chunks: chunk.Iterator = .{ .bytes = packet[chunk.common_header_len..] };
+        while (try chunks.next()) |c| {
+            if (c.type != .reconfig) continue;
+            var params: chunk.ParameterIterator = .{ .bytes = c.value };
+            while (try params.next()) |param| {
+                const kind, const value = param;
+                if (kind != .reconfig_response) continue;
+                out[n] = .{ std.mem.readInt(u32, value[0..4], .big), std.mem.readInt(u32, value[4..8], .big) };
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+test "both requests in a RE-CONFIG chunk are answered, again when retransmitted" {
+    var p: Pair = undefined;
+    try p.init(47, .{ .interleaving = false });
+    defer p.deinit();
+    const seq = p.b.peer_request_seq;
+    var buffer: [64]u8 = undefined;
+    const outgoing = resetRequest(&buffer, seq, p.b.receiver.?.cumulative_tsn, &.{1});
+    std.mem.writeInt(u16, buffer[outgoing.len..][0..2], 14, .big);
+    std.mem.writeInt(u16, buffer[outgoing.len + 2 ..][0..2], 8, .big);
+    std.mem.writeInt(u32, buffer[outgoing.len + 4 ..][0..4], seq +% 1, .big);
+    const both = buffer[0 .. outgoing.len + 8];
+
+    var responses: [4][2]u32 = undefined;
+    const success = @backingInt(chunk.ReconfigResult.success_performed);
+    const denied = @backingInt(chunk.ReconfigResult.denied);
+    for (0..2) |round| {
+        try injectChunk(&p.b, ms * (round + 1), .reconfig, both);
+        try testing.expectEqual(2, try reconfigResponses(&p.b, ms * (round + 1), &responses));
+        try testing.expectEqual([2]u32{ seq, success }, responses[0]);
+        try testing.expectEqual([2]u32{ seq +% 1, denied }, responses[1]);
+    }
+    try testing.expectEqual(1, Pair.count(&p.b, .incoming_reset));
+
+    // A request far out of sequence is refused without disturbing the answers kept.
+    var stray: [8]u8 = undefined;
+    std.mem.writeInt(u16, stray[0..2], 14, .big);
+    std.mem.writeInt(u16, stray[2..4], 8, .big);
+    std.mem.writeInt(u32, stray[4..8], seq +% 100, .big);
+    try injectChunk(&p.b, 3 * ms, .reconfig, &stray);
+    try testing.expectEqual(1, try reconfigResponses(&p.b, 3 * ms, &responses));
+    try testing.expectEqual([2]u32{ seq +% 100, @backingInt(chunk.ReconfigResult.bad_sequence) }, responses[0]);
+    try injectChunk(&p.b, 4 * ms, .reconfig, both);
+    try testing.expectEqual(2, try reconfigResponses(&p.b, 4 * ms, &responses));
+    try testing.expectEqual([2]u32{ seq, success }, responses[0]);
+    try testing.expectEqual([2]u32{ seq +% 1, denied }, responses[1]);
+}
+
 fn injectSack(to: *Association, now: u64, cum: u32, gaps: []const [2]u16) !void {
     var value: [12 + 4 * 8]u8 = undefined;
     std.mem.writeInt(u32, value[0..4], cum, .big);

@@ -152,10 +152,15 @@ heartbeat_nonce: u64 = 0,
 
 next_request_seq: u32 = 0,
 peer_request_seq: u32 = 0,
-last_response: ?Response = null,
+/// Answers to the peer's last two requests, by sequence number parity, for
+/// repeating to a retransmitted one (RFC 6525 section 5.2.1).
+answered: [2]?Response = .{ null, null },
 request: ?ReconfigRequest = null,
 pending_resets: std.ArrayList(u16) = .empty,
-response_due: ?Response = null,
+/// A RE-CONFIG chunk carries at most two requests, so two answers can wait.
+responses_due: [2]Response = undefined,
+responses_due_len: u8 = 0,
+deferred_seq: u32 = 0,
 deferred_streams: [64]u16 = undefined,
 deferred_stream_count: usize = 0,
 /// An incoming reset answered `in_progress` waits for earlier data.
@@ -721,7 +726,8 @@ fn handleReconfig(a: *Association, c: chunk.Chunk) Allocator.Error!void {
             .outgoing_reset => try a.handleOutgoingResetRequest(value),
             .incoming_reset => {
                 if (value.len < 4) return;
-                a.respond(std.mem.readInt(u32, value[0..4], .big), .denied);
+                const seq = std.mem.readInt(u32, value[0..4], .big);
+                if (!a.answerRepeated(seq)) a.respond(seq, .denied);
             },
             .reconfig_response => a.handleReconfigResponse(value),
             else => {},
@@ -729,10 +735,41 @@ fn handleReconfig(a: *Association, c: chunk.Chunk) Allocator.Error!void {
     }
 }
 
+/// Answers the next request in sequence, `seq`, and consumes it.
 fn respond(a: *Association, seq: u32, result: chunk.ReconfigResult) void {
-    if (seq == a.peer_request_seq) a.peer_request_seq +%= 1;
-    a.last_response = .{ .seq = seq, .result = result };
-    a.response_due = .{ .seq = seq, .result = result };
+    a.peer_request_seq +%= 1;
+    a.answered[seq & 1] = .{ .seq = seq, .result = result };
+    a.queueResponse(.{ .seq = seq, .result = result });
+}
+
+fn queueResponse(a: *Association, response: Response) void {
+    for (a.responses_due[0..a.responses_due_len]) |*due| {
+        if (due.seq == response.seq) {
+            due.* = response;
+            return;
+        }
+    }
+    if (a.responses_due_len == a.responses_due.len) {
+        a.responses_due[0] = a.responses_due[1];
+        a.responses_due_len -= 1;
+    }
+    a.responses_due[a.responses_due_len] = response;
+    a.responses_due_len += 1;
+}
+
+/// Answers a request that is not the next in sequence: a retransmission gets
+/// its answer again, anything else `bad_sequence`. False for the next request.
+fn answerRepeated(a: *Association, seq: u32) bool {
+    if (seq == a.peer_request_seq) return false;
+    if (a.answered[seq & 1]) |*last| {
+        if (last.seq == seq) {
+            if (last.result == .in_progress and a.receiver.?.deferredResetDone()) last.result = .success_performed;
+            a.queueResponse(last.*);
+            return true;
+        }
+    }
+    a.queueResponse(.{ .seq = seq, .result = .bad_sequence });
+    return true;
 }
 
 fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Error!void {
@@ -740,22 +777,7 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
     const seq = std.mem.readInt(u32, value[0..4], .big);
     const last_tsn = std.mem.readInt(u32, value[8..12], .big);
 
-    if (seq != a.peer_request_seq) {
-        if (a.last_response) |last| {
-            if (seq == last.seq) {
-                // A retransmitted request: repeat the answer, or finish a deferred reset.
-                if (last.result == .in_progress and a.receiver.?.deferredResetDone()) {
-                    a.response_due = .{ .seq = seq, .result = .success_performed };
-                    a.last_response = a.response_due;
-                } else {
-                    a.response_due = .{ .seq = last.seq, .result = last.result };
-                }
-                return;
-            }
-        }
-        a.response_due = .{ .seq = seq, .result = .bad_sequence };
-        return;
-    }
+    if (a.answerRepeated(seq)) return;
 
     var streams_buffer: [64]u16 = undefined;
     if ((value.len - 12) / 2 > streams_buffer.len) return a.respond(seq, .denied);
@@ -771,14 +793,10 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
 
     // Not consumed, so the peer's retry is processed once the earlier reset
     // is done, or the application has read the resets already reported.
-    if (a.queued_resets + count > max_queued_resets) {
-        a.response_due = .{ .seq = seq, .result = .in_progress };
-        return;
-    }
+    if (a.queued_resets + count > max_queued_resets) return a.queueResponse(.{ .seq = seq, .result = .in_progress });
     if (!a.receiver.?.deferredResetDone()) {
         // Not consumed, so the peer's retry is processed once the earlier reset is done.
-        a.response_due = .{ .seq = seq, .result = .in_progress };
-        return;
+        return a.queueResponse(.{ .seq = seq, .result = .in_progress });
     }
     if (try a.receiver.?.requestReset(last_tsn, streams)) {
         a.respond(seq, .success_performed);
@@ -786,6 +804,7 @@ fn handleOutgoingResetRequest(a: *Association, value: []const u8) Allocator.Erro
     } else {
         a.respond(seq, .in_progress);
         a.reset_deferred = true;
+        a.deferred_seq = seq;
         a.deferred_stream_count = count;
         @memcpy(a.deferred_streams[0..count], streams);
     }
@@ -795,10 +814,10 @@ fn finishDeferredReset(a: *Association) void {
     for (a.deferred_streams[0..a.deferred_stream_count]) |id| a.emit(.{ .incoming_reset = id });
     a.deferred_stream_count = 0;
     a.reset_deferred = false;
-    if (a.last_response) |*last| {
-        if (last.result == .in_progress) {
+    if (a.answered[a.deferred_seq & 1]) |*last| {
+        if (last.seq == a.deferred_seq and last.result == .in_progress) {
             last.result = .success_performed;
-            a.response_due = last.*;
+            a.queueResponse(last.*);
         }
     }
 }
@@ -1027,7 +1046,7 @@ fn controlTimeout(a: *Association) void {
 /// True when `pollPacket` would produce something now.
 pub fn wantsToSend(a: *const Association) bool {
     if (a.standalone.items.len > 0 or a.heartbeat_acks.items.len > 0) return true;
-    if (a.control_due or a.cookie_ack_due or a.shutdown_ack_due or a.sack_needed or a.response_due != null) return true;
+    if (a.control_due or a.cookie_ack_due or a.shutdown_ack_due or a.sack_needed or a.responses_due_len > 0) return true;
     if (a.request) |r| if (!r.sent) return true;
     if (a.heartbeat_due) return true;
     if (a.state == .established or a.state == .shutdown_pending or a.state == .shutdown_received) {
@@ -1126,20 +1145,20 @@ fn writeHeartbeat(a: *Association, w: *chunk.Writer, sent: u64) void {
 
 fn writeReconfig(a: *Association, w: *chunk.Writer) void {
     var len: usize = 0;
-    if (a.response_due != null) len += chunk.parameterLength(8);
+    len += a.responses_due_len * chunk.parameterLength(8);
     const request = if (a.request) |*r| (if (!r.sent) r else null) else null;
     if (request) |r| len += chunk.parameterLength(12 + r.streams.items.len * 2);
     if (len == 0) return;
 
     const value = w.chunk(.reconfig, 0, len) orelse return;
     var at: usize = 0;
-    if (a.response_due) |response| {
+    for (a.responses_due[0..a.responses_due_len]) |response| {
         var param: [8]u8 = undefined;
         std.mem.writeInt(u32, param[0..4], response.seq, .big);
         std.mem.writeInt(u32, param[4..8], @backingInt(response.result), .big);
         at += chunk.writeParameter(value[at..], .reconfig_response, &param);
-        a.response_due = null;
     }
+    a.responses_due_len = 0;
     if (request) |r| {
         var param: [12 + 128]u8 = undefined;
         std.mem.writeInt(u32, param[0..4], r.seq, .big);
