@@ -115,6 +115,9 @@ pub const Certificate = struct {
         errdefer certificate.deinit();
         try check(c.mbedtls_x509_crt_parse_der(&certificate.crt, cert_der.ptr, cert_der.len));
         try check(c.mbedtls_pk_parse_key(&certificate.key, key_der.ptr, key_der.len, null, 0, rng, &r));
+        // Signing with an RSA key writes its blinding state, so one key could
+        // not be shared across runtime threads; ECDSA signing writes nothing.
+        if (c.mbedtls_pk_get_type(&certificate.key) != c.MBEDTLS_PK_ECKEY) return error.DtlsFailure;
         certificate.fingerprint = .of(.@"sha-256", certificate.der());
     }
 
@@ -239,6 +242,7 @@ pub const Session = struct {
             return 0;
         }
         const raw = crt.*.raw.p[0..crt.*.raw.len];
+        if (!cheapToVerify(&crt.*.pk)) return c.MBEDTLS_ERR_X509_FATAL_ERROR;
         for (s.expected[0..s.expected_count]) |*expected| {
             const actual = sdp.Fingerprint.of(expected.algorithm, raw);
             if (std.crypto.timing_safe.eql([64]u8, actual.digest, expected.digest) and actual.len == expected.len) {
@@ -249,6 +253,16 @@ pub const Session = struct {
         }
         // A positive value would be taken as success by the handshake.
         return c.MBEDTLS_ERR_X509_FATAL_ERROR;
+    }
+
+    /// The remote picks its own certificate, and an RSA signature check costs
+    /// time growing with the modulus and public exponent, which Mbed TLS
+    /// bounds only at 8192 bits each. Refused here, before any signature from
+    /// the key is checked, so one handshake cannot stall the runtime thread.
+    fn cheapToVerify(pk: *const c.mbedtls_pk_context) bool {
+        if (c.mbedtls_pk_get_type(pk) != c.MBEDTLS_PK_RSA) return true;
+        const rsa: *const c.mbedtls_rsa_context = @ptrCast(@alignCast(pk.private_pk_ctx orelse return false));
+        return c.mbedtls_mpi_bitlen(&rsa.private_N) <= 4096 and c.mbedtls_mpi_bitlen(&rsa.private_E) <= 32;
     }
 
     fn send(context: ?*anyopaque, buffer: [*c]const u8, len: usize) callconv(.c) c_int {
@@ -581,5 +595,25 @@ test "handshakes complete on every ECDHE group" {
         _ = try handshake(&pair, null);
         try testing.expectEqual(State.connected, pair.client.state);
         try testing.expectEqual(State.connected, pair.server.state);
+    }
+}
+
+test "refuses RSA keys that cost too much to verify" {
+    const Case = struct { modulus_bytes: usize, exponent: []const u8, cheap: bool };
+    const huge_exponent: [64]u8 = @splat(0xff);
+    const cases = [_]Case{
+        .{ .modulus_bytes = 512, .exponent = &.{ 1, 0, 1 }, .cheap = true },
+        .{ .modulus_bytes = 1024, .exponent = &.{ 1, 0, 1 }, .cheap = false },
+        .{ .modulus_bytes = 256, .exponent = &huge_exponent, .cheap = false },
+    };
+    var modulus: [1024]u8 = @splat(0xff);
+    for (cases) |case| {
+        var pk: c.mbedtls_pk_context = undefined;
+        c.mbedtls_pk_init(&pk);
+        defer c.mbedtls_pk_free(&pk);
+        try check(c.mbedtls_pk_setup(&pk, c.mbedtls_pk_info_from_type(c.MBEDTLS_PK_RSA)));
+        const rsa: *c.mbedtls_rsa_context = @ptrCast(@alignCast(pk.private_pk_ctx.?));
+        try check(c.mbedtls_rsa_import_raw(rsa, &modulus, case.modulus_bytes, null, 0, null, 0, null, 0, case.exponent.ptr, case.exponent.len));
+        try testing.expectEqual(case.cheap, Session.cheapToVerify(&pk));
     }
 }
