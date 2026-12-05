@@ -66,10 +66,16 @@ the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
 
 | Check | Result |
 | --- | --- |
-| `zig build test` (Debug, Windows 11) | Passing, including every new regression test |
+| `zig build test`, Windows 11, Debug and `-Dcpu=baseline` | Passing, including every new regression test |
+| `zig build test`, Linux (WSL2), Debug, ReleaseSafe, ReleaseFast (`-Dfuzz-iterations=20000`), and baseline ReleaseSafe | Passing |
+| ThreadSanitizer (`-Dsanitize-thread=true`, Mbed TLS included) | Passing |
+| `zig build fuzz -Doptimize=ReleaseSafe --fuzz=2M` (STUN, SDP, SCTP with and without I-DATA) | 8.0 million inputs in 346 s, 7.3% coverage of instrumented edges, no failures |
+| Baseline binaries under `qemu-x86_64 -cpu qemu64` and `-cpu Westmere` | Tests and an AES-GCM transfer pass |
+| Cross-compilation for x86_64 and aarch64 Linux, macOS, and Windows | Builds |
 | `zig build interop`, Pion webrtc v4.2.26 | 4/4: both roles, with and without interleaving |
 | `zig build interop`, Chromium (`peer.mjs`) | 4/4 without the interleaving field trial, 4/4 with it |
 | libdatachannel interop | Not re-run in this pass |
+| AddressSanitizer | Not available in Zig 0.17. Valgrind runs from earlier passes are in [protocol.md](protocol.md). |
 
 ## CPU support
 
