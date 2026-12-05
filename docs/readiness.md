@@ -42,10 +42,16 @@ is still blocked by checks that were not run:
 | b3fd077 | SCTP | FORWARD-TSN is accepted in SHUTDOWN-SENT, as DATA is |
 | 18110e1 | DCEP | An OPEN that cannot become a channel resets its stream instead of being ignored |
 | e9de0f2 | SCTP | A failed allocation no longer drops pending stream resets |
+| 4f763f5 | SCTP | A peer that flips a gap on and off can no longer overflow a chunk's miss count, which panicked in safe builds |
+| e114188 | DTLS | x86_64 builds for a CPU without AES-NI, PCLMULQDQ, or AVX pick Zig's or Mbed TLS's AES-GCM at run time (see [CPU support](#cpu-support)) |
 | 7c40cbb | TURN, ICE | 438 Stale Nonce retries are bounded, long realms and nonces fit the request buffer, and one relay's errors no longer stop the ICE checks and consent of the whole agent |
 
-Each behavior change has a regression test that fails without it, except
-the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
+The regression tests for c0130ed, b1d8869, 4bfd8aa, b3fd077, 18110e1,
+4f763f5, and the TURN part of 7c40cbb were run against the code before the
+fix and fail there. The tests for the earlier commits were written to fail
+first. e3fffba (one miss per SACK, which 4f763f5's test exercises), the
+memory wipes (eb7d425), the allocation-failure path (e9de0f2), and the ICE
+part of 7c40cbb have no test of their own.
 
 ## Open issues
 
@@ -75,6 +81,7 @@ the memory wipes (eb7d425) and the allocation-failure path (e9de0f2).
 | `zig build interop`, Pion webrtc v4.2.26 | 4/4: both roles, with and without interleaving |
 | `zig build interop`, Chromium (`peer.mjs`) | 4/4 without the interleaving field trial, 4/4 with it |
 | libdatachannel interop | Not re-run in this pass |
+| Abandoning a message partway through sending (placeholder TSN in FORWARD-TSN) | rtc-zig with itself only. Interop sends single-chunk unreliable messages, so dcsctp (libwebrtc, Bedrock) never saw it. |
 | AddressSanitizer | Not available in Zig 0.17. Valgrind runs from earlier passes are in [protocol.md](protocol.md). |
 
 ## CPU support
