@@ -116,6 +116,39 @@ Release builds:
 | aarch64 macOS | Default (`apple_m1`) | Zig's |
 | aarch64 Linux or Windows, generic | `-Dcpu=baseline` | Mbed TLS's, with its own detection of the crypto extensions |
 
+## Benchmarks
+
+`rtc-bench` on WSL2, Ryzen 5 5500, ReleaseFast, base a3fd092 against the
+commit shown, alternating binaries per trial (`benchmarks/ab.sh`), medians.
+
+At 36b0199 (per-channel admission), 3 trials on a quiet host:
+
+| Workload | a3fd092 | 36b0199 |
+| --- | ---: | ---: |
+| Round trip p50 (µs) | 91.0 | 91.7 |
+| Reliable 64 B (msg/s) | 1.868 M | 1.823 M (-2.4%, within run-to-run spread) |
+| Reliable 1 KiB / 64 KiB / 256 KiB | | +1.8% / +2.9% / +1.0% (162 MiB/s at 256 KiB) |
+| Unreliable 64 B | | +1.7% |
+| `Connection` round trip p50 (µs) | 211 | 214 |
+| `Connection` 64 B (msg/s) | 2.08 M | 1.90 M (-8.5%) |
+| `Connection` 1 KiB | | +3.3% |
+| Memory per connection at 500 (KiB) | 35.7 | 35.7 |
+
+The `Connection` 64 B drop is the per-message overhead now charged against
+the send buffer (`would_block` waits 3.5 k to 10.1 k): the queue holds fewer
+tiny messages, as intended.
+
+At 6466605 (the end of this pass), the host was not quiet. Both binaries
+lost up to 30% from one trial to the next, and the same base binary ranged
+from 81 to 111 MiB/s for 64 B messages across runs. Medians moved by -10% to
++25% in both directions with overlapping ranges, so these runs show no
+regression and no improvement that can be told apart from noise. Memory per
+connection at 500 connections was 35.7 KiB (35.9 at the base), and the
+`Connection` round trip p99 was 331 µs (395 at the base). Raw data:
+`benchmarks/results/benchmark-host-20261204-ab-a3fd092-6466605.jsonl` and
+`...-ab2-...jsonl`. A quiet-host rerun is still needed for the SCTP changes
+after 36b0199.
+
 ## Soak configurations
 
 `rtc-bench soak <seconds> <connections>` (see
