@@ -48,8 +48,9 @@ is still blocked by checks that were not run:
 
 The regression tests for c0130ed, b1d8869, 4bfd8aa, b3fd077, 18110e1,
 4f763f5, and the TURN part of 7c40cbb were run against the code before the
-fix and fail there. The tests for the earlier commits were written to fail
-first. e3fffba (one miss per SACK, which 4f763f5's test exercises), the
+fix and fail there, as did those for a431f02 and 36b0199. The tests for
+85d5c09, 267ff26, 0348364, and c2423d8 were not re-run against the old code.
+e3fffba (one miss per SACK, which 4f763f5's test exercises), the
 memory wipes (eb7d425), the allocation-failure path (e9de0f2), and the ICE
 part of 7c40cbb have no test of their own.
 
