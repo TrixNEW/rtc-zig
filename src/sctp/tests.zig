@@ -1072,6 +1072,25 @@ test "a SACK overtaken by a newer one, or a SHUTDOWN, retransmits nothing at onc
     try testing.expectEqual(0, sender.retransmits);
 }
 
+test "a peer flipping a gap on and off cannot overflow the miss count" {
+    var p: Pair = undefined;
+    try p.init(49, .{});
+    defer p.deinit();
+    var buffer: [mtu]u8 = undefined;
+    for (0..4) |_| try p.a.send(1, 53, "x", .{});
+    while (p.a.pollPacket(1, &buffer)) |_| {}
+    const sender = &p.a.sender.?;
+    const cum = sender.cumulative_ack;
+    const flight = sender.flight_size;
+    for (0..300) |_| {
+        try injectSack(&p.a, 2, cum, &.{.{ 2, 3 }});
+        try injectSack(&p.a, 2, cum, &.{});
+    }
+    // Only the chunk the gaps really report missing is sent again.
+    try testing.expectEqual(1, sender.retransmits);
+    try testing.expectEqual(flight - sender.outstanding.at(0).len, sender.flight_size);
+}
+
 test "abandoning a message cut short frees what the receiver holds of it" {
     for ([_]bool{ true, false }) |interleaving| {
         var p: Pair = undefined;

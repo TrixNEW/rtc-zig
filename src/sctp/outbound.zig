@@ -566,7 +566,8 @@ pub const Sender = struct {
                 if (o.state != .reneged) continue;
                 s.setState(o, .in_flight);
                 s.flight_size += o.len;
-                o.misses += 1;
+                // A peer can flip the gap on and off without end.
+                o.misses +|= 1;
             }
         }
 
