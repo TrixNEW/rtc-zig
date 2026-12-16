@@ -1,8 +1,15 @@
 # NetherNet compatibility
 
-How what nethernet-zig uses from libdatachannel maps onto rtc-zig. The
-nethernet-zig adapter (`src/transport/peer.zig`) still targets
-libdatachannel. No nethernet-zig code was changed as part of this work.
+NetherNet uses a worker per runtime. Each worker owns its peers, polls RTC
+events and accepts signaling operations through `Runtime.post`. Application
+threads send and receive through `Connection`. Its notification hook may
+wake a consumer and must never wait for that consumer. A receive slice
+remains borrowed until the next receive or destruction.
+
+`sendBatchParts` admits every fragment before copying its one-byte segment
+prefix and payload directly into the ring. `initial_send_queue` limits
+initial capacity and `send_queue` caps growth. A runtime reading an old
+ring keeps that storage until the current pump completes.
 
 ## API mapping
 
@@ -36,9 +43,9 @@ libdatachannel. No nethernet-zig code was changed as part of this work.
 
 | Area | libdatachannel | rtc-zig | Effect on NetherNet |
 | --- | --- | --- | --- |
-| Threads | Callbacks on library threads | Events are polled on the runtime's thread. Other threads use `Connection`. | The adapter needs to poll instead of registering callbacks. |
+| Threads | Callbacks on library threads | Events are polled on the runtime's thread. Other threads use `Connection`. | One worker drains events for all of its peers. |
 | Send backpressure | Buffers without a hard limit; callers check the buffered amount | `send` fails at once with `WouldBlock`. One channel's share is capped, so at least a quarter of `send_buffer` stays free for the others. | A reliable backlog can't block `UnreliableDataChannel`. `WouldBlock` maps to nethernet-zig's existing buffered-amount check. |
-| Per-channel limit | Caller-side `maximum_buffered_send` | `Connection.Options.channel_limit`, enforced in `sendBatch` | The caller-side check can move into the library. |
+| Per-channel limit | Caller-side `maximum_buffered_send` | `Connection.Options.channel_limit`, enforced in `sendBatch` | Admission checks this limit under the connection lock. |
 | Largest message | `rtcGetRemoteMaxMessageSize` | `remoteMaxMessageSize`. `MessageTooLarge` for anything above the remote's limit or `largestSendable()`. | Same check as today. |
 | Interleaving | Not offered | Offered by default, used only when the peer offers it | Bedrock (libwebrtc) is expected not to offer it, so DATA chunks are used, as with libdatachannel. |
 | DTLS | 1.2 | 1.2, AES-GCM and ChaCha20-Poly1305 | Same as libdatachannel on Mbed TLS. |
@@ -50,6 +57,6 @@ libdatachannel. No nethernet-zig code was changed as part of this work.
 | nethernet-zig's channel pair (`ReliableDataChannel` ordered and reliable, `UnreliableDataChannel` unordered with `maxRetransmits` 0) against itself, Pion, libdatachannel, and Chromium | Passing (`zig build interop`, `tests/peer.zig`) |
 | Unreliable traffic while the reliable channel is backlogged | Passing (`tests/connection.zig`) |
 | Following a client whose NAT rebinds | Passing (`tests/peer.zig`) |
-| nethernet-zig built on rtc-zig | Not done. Needs a new adapter. |
+| nethernet-zig built on rtc-zig | Implemented. See the integration tests in nethernet-zig. |
 | Vanilla Minecraft Bedrock clients | Not tested. This is a release blocker. |
 | Microsoft's NetherNet signaling and TURN relays | Not tested |

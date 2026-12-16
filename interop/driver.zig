@@ -87,6 +87,9 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     var unreliable: ?rtc.Peer.Channel = null;
     var reliable_echo: Echo = .{};
     var unreliable_echo: Echo = .{};
+    var phase: enum { opening, warmup, dropping, abandoning, recovering, traffic } = .opening;
+    var binary: [4096]u8 = undefined;
+    for (&binary, 0..) |*byte, i| byte.* = @truncate(i);
     var pattern: [200_000]u8 = undefined;
     // Printable, so peers whose APIs pass text as C strings can echo it intact.
     for (&pattern, 0..) |*b, i| b.* = @intCast(' ' + (i *% 31) % 95);
@@ -116,6 +119,17 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
                     if (m.binary != (index % 2 == 0)) return error.WrongMessageType;
                     reliable_echo.received += 1;
                 } else if (unreliable != null and m.channel == unreliable.?) {
+                    if (!m.binary) return error.WrongMessageType;
+                    if (phase == .warmup) {
+                        if (!std.mem.eql(u8, m.data, "ready")) return error.CorruptEcho;
+                        phase = .dropping;
+                        continue;
+                    }
+                    if (phase == .recovering) {
+                        if (!std.mem.eql(u8, m.data, &binary)) return error.CorruptEcho;
+                        phase = .traffic;
+                        continue;
+                    }
                     if (m.data.len != 32 or !std.mem.eql(u8, m.data, pattern[0..32])) return error.CorruptEcho;
                     unreliable_echo.received += 1;
                 }
@@ -145,6 +159,28 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
         };
 
         if (reliable != null and unreliable != null and reliable_echo.sent == 0 and peer.getState() == .connected) {
+            if (phase == .opening) {
+                // Before DCEP acknowledgement even an unordered channel sends in order.
+                try peer.send(unreliable.?, "ready", true);
+                phase = .warmup;
+                continue;
+            }
+            if (phase == .dropping and peer.sendCharge().charged == 0) {
+                // Lose the first fragment while most of the message is still queued.
+                // A subsequent binary message must survive the (I-)FORWARD-TSN.
+                try peer.send(unreliable.?, pattern[0..65_536], true);
+                var buf: [rtc.max_datagram]u8 = undefined;
+                const dropped = peer.pollTransmit(runtime.now(), &buf) orelse return error.NoFragment;
+                if (dropped.data.len < 1000 or peer.bufferedAmount(unreliable.?) == 0) return error.NoFragment;
+                phase = .abandoning;
+                continue;
+            }
+            if (phase == .abandoning and peer.sendCharge().charged == 0) {
+                try peer.send(unreliable.?, &binary, true);
+                phase = .recovering;
+                continue;
+            }
+            if (phase != .traffic) continue;
             for (0..sizes.len * 3) |i| {
                 const size = sizes[i % sizes.len];
                 try peer.send(reliable.?, pattern[0..size], i % 2 == 0);
@@ -160,6 +196,9 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
             peer.closeChannel(unreliable.?);
         }
     }
+    std.debug.print("  timeout during {t}, reliable {d}/{d}, unreliable {d}/{d}, send charge {d}\n", .{
+        phase, reliable_echo.received, reliable_echo.sent, unreliable_echo.received, unreliable_echo.sent, peer.sendCharge().charged,
+    });
     return error.Timeout;
 }
 

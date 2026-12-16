@@ -4,6 +4,16 @@ The state of rtc-zig as a replacement for libdatachannel under nethernet-zig
 (Bifrost, Quark v6). This covers the audit and hardening pass that began at
 commit a3fd092.
 
+## Integration update
+
+The current interop driver drops a fragment of a large unreliable message
+and checks that the next message gets through. The earlier results below
+describe the original audit. Mbed TLS payload allocations now have a
+512 KiB session cap and a configurable 1 GiB process cap. Allocator
+overhead and application or SCTP buffers are separate. Candidates with
+a mismatched ICE ufrag are ignored. An untagged remote candidate still
+needs generation isolation by the signaling layer.
+
 ## Classification
 
 **Not ready for production with Minecraft Bedrock.** The protocol stack
@@ -15,8 +25,8 @@ is still blocked by checks that were not run:
    connected through rtc-zig. Chromium (libwebrtc) is the closest proxy and
    passes, but neither Bedrock's own configuration nor NetherNet signaling has
    been exercised.
-2. **nethernet-zig adapter.** nethernet-zig still calls libdatachannel. The
-   mapping is in [nethernet.md](nethernet.md); the adapter is not written.
+2. **NetherNet deployment.** The [adapter](nethernet.md) now uses rtc-zig.
+   Production signaling, relay credentials and real gameplay still need validation.
 3. **Hosted CI.** `.github/workflows/ci.yml` has never run on a hosted runner.
 4. **Platforms.** Tested on Windows 11 and Linux (WSL2) on x86_64 only. macOS,
    ARM64, and multi-core Windows servers are untested.
@@ -60,11 +70,7 @@ part of 7c40cbb have no test of their own.
 | --- | --- | --- | --- |
 | ICE-lite | A peer-reflexive request can move the path once after a restart | Medium, only with `ice.lite` | NetherNet does not use lite. Already documented in [protocol.md](protocol.md). |
 | DTLS, ICE-lite | Without HelloVerifyRequest the server role can reflect handshakes to unverified addresses | Medium, only with `ice.lite` | Full ICE verifies the address before DTLS |
-| ICE | Remote candidates are not filtered for IPv4-mapped IPv6 or our own addresses | Low | Private and loopback addresses must stay allowed for LAN play |
-| ICE | 487 role-conflict retries are not paced | Low | |
 | ICE | The transaction table is flushed globally rather than per pair | Low | |
-| ICE | Trickled candidates are not tied to an ICE generation | Low | A late candidate from before a restart can pair with the new credentials |
-| DTLS | Mbed TLS allocates through libc without a per-peer cap | Low | `rtc.dtls.nativeAllocatedBytes()` reports usage |
 | DTLS | Generic aarch64 builds use Mbed TLS's AES-GCM, which costs 9-14% of bulk throughput on x86_64 and was not measured on aarch64. Outside Linux, Mbed TLS assumes the crypto extensions are present. | Low | See [CPU support](#cpu-support) |
 | SCTP | A reset of all streams (no stream list) emits no events | Low | WebRTC only resets named streams |
 | DCEP | Lifetimes over 65 535 ms are clamped | Low | `channel.Options.max_lifetime_ms` is `u16` |

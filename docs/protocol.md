@@ -21,6 +21,16 @@ section with ICE, DTLS 1.2, and SCTP. There is no RTP, SRTP, or media.
 The `use_srtp` DTLS extension is negotiated without deriving keys, because
 Pion and libdatachannel refuse handshakes without it.
 
+## Session boundaries
+
+Trickled candidates may carry an ICE username fragment. A mismatch
+with the active remote description is ignored. A signaling layer that
+omits it must avoid replaying candidates across ICE restarts. On a
+shared socket, an authenticated check for a new peer at an occupied
+address triggers a consent challenge to the incumbent. Before the
+server starts DTLS it ignores stale encrypted records from a previous
+session at that address.
+
 ## Interoperability
 
 `zig build interop` runs a scripted session against an echo peer with
