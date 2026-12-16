@@ -50,7 +50,18 @@ const srtp_profiles = [_]c.mbedtls_ssl_srtp_profile{
     c.MBEDTLS_TLS_SRTP_UNSET,
 };
 
+const Account = opaque {};
 extern fn rtc_mbedtls_live_bytes() usize;
+extern fn rtc_mbedtls_set_limit(bytes: usize) void;
+extern fn rtc_mbedtls_account(maximum: usize) ?*Account;
+extern fn rtc_mbedtls_release(a: *Account) void;
+extern fn rtc_mbedtls_swap(a: ?*Account) ?*Account;
+
+/// Caps live Mbed TLS payload bytes across the process. Defaults to 1 GiB.
+/// Reducing it leaves existing allocations intact.
+pub fn setNativeMemoryLimit(bytes: usize) void {
+    rtc_mbedtls_set_limit(bytes);
+}
 
 /// Bytes Mbed TLS holds across the whole process. It allocates from libc
 /// rather than a peer's allocator, so this is the only view of that memory.
@@ -149,6 +160,7 @@ pub const State = enum { handshaking, connected, closed, failed };
 
 /// Must not move once initialized: Mbed TLS keeps pointers into it.
 pub const Session = struct {
+    account: *Account,
     config: c.mbedtls_ssl_config,
     ssl: c.mbedtls_ssl_context,
     random: std.Random,
@@ -180,12 +192,15 @@ pub const Session = struct {
         mtu: u16,
     ) Error!void {
         s.* = .{
+            .account = rtc_mbedtls_account(512 * 1024) orelse return error.OutOfMemory,
             .config = undefined,
             .ssl = undefined,
             .random = random,
             .role = role,
             .allocator = allocator,
         };
+        const previous = rtc_mbedtls_swap(s.account);
+        defer _ = rtc_mbedtls_swap(previous);
         c.mbedtls_ssl_config_init(&s.config);
         c.mbedtls_ssl_init(&s.ssl);
         errdefer s.deinit();
@@ -210,6 +225,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(s: *Session) void {
+        defer rtc_mbedtls_release(s.account);
         c.mbedtls_ssl_free(&s.ssl);
         c.mbedtls_ssl_config_free(&s.config);
         s.queue.deinit(s.allocator);
@@ -317,6 +333,8 @@ pub const Session = struct {
 
     fn advance(s: *Session) Error!void {
         if (s.state != .handshaking) return;
+        const previous = rtc_mbedtls_swap(s.account);
+        defer _ = rtc_mbedtls_swap(previous);
         const ret = c.mbedtls_ssl_handshake(&s.ssl);
         if (ret == c.MBEDTLS_ERR_SSL_WANT_READ or ret == c.MBEDTLS_ERR_SSL_WANT_WRITE) return;
         if (ret == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) {
@@ -334,12 +352,15 @@ pub const Session = struct {
     /// Feeds one datagram. After this, call `read` until it returns null.
     pub fn feed(s: *Session, now: u64, datagram: []const u8) Error!void {
         s.now = now;
-        if (!s.started) {
-            if (s.role == .client) return;
-            s.started = true;
-        }
         const records = wholeRecords(datagram);
         if (records.len == 0) return;
+        if (!s.started) {
+            // A reused UDP mapping can deliver encrypted records from the previous
+            // connection before ClientHello. They cannot start a DTLS session.
+            if (s.role == .client or records[0] != 22 or records[3] != 0 or records[4] != 0 or
+                records.len < 25 or records[13] != 1) return;
+            s.started = true;
+        }
         s.incoming = records;
         if (s.state == .handshaking) try s.advance();
     }
@@ -365,6 +386,8 @@ pub const Session = struct {
             s.incoming = null;
             return null;
         }
+        const previous = rtc_mbedtls_swap(s.account);
+        defer _ = rtc_mbedtls_swap(previous);
         while (true) {
             const ret = c.mbedtls_ssl_read(&s.ssl, buffer.ptr, buffer.len);
             if (ret > 0) return buffer[0..@intCast(ret)];
@@ -407,6 +430,8 @@ pub const Session = struct {
         s.direct = out;
         s.direct_len = 0;
         defer s.direct = null;
+        const previous = rtc_mbedtls_swap(s.account);
+        defer _ = rtc_mbedtls_swap(previous);
         const ret = c.mbedtls_ssl_write(&s.ssl, plaintext.ptr, plaintext.len);
         if (ret < 0) {
             if (ret == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
@@ -419,6 +444,8 @@ pub const Session = struct {
     /// Sends close_notify so the peer can tear down without waiting for
     /// consent to expire.
     pub fn close(s: *Session) void {
+        const previous = rtc_mbedtls_swap(s.account);
+        defer _ = rtc_mbedtls_swap(previous);
         if (s.state == .connected) _ = c.mbedtls_ssl_close_notify(&s.ssl);
         if (s.state == .handshaking or s.state == .connected) s.state = .closed;
     }
@@ -475,6 +502,11 @@ test "handshake verifies fingerprints and carries data" {
     pair.client.expectFingerprints(&.{b.fingerprint});
     pair.server.expectFingerprints(&.{a.fingerprint});
 
+    var stale: [65]u8 = @splat(0);
+    stale[0..5].* = .{ 23, 0xfe, 0xfd, 0, 1 };
+    stale[12] = stale.len - 13;
+    try pair.server.feed(0, &stale);
+    try testing.expect(!pair.server.started);
     _ = try handshake(&pair, null);
     try testing.expectEqual(State.connected, pair.client.state);
     try testing.expectEqual(State.connected, pair.server.state);
