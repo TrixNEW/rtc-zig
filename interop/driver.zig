@@ -62,7 +62,24 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     var runtime: rtc.Runtime = undefined;
     try runtime.init(gpa, io, .{ .bind = .{ .ip4 = .loopback(0) } });
     defer runtime.deinit();
-    const handle = try runtime.createPeer(.{ .certificate = certificate, .seed = undefined, .sctp = .{ .interleaving = interleaving } }, .{});
+    const relay = for (peer_argv) |arg| {
+        if (std.mem.eql(u8, arg, "-turn")) break true;
+    } else false;
+    var servers: [1]rtc.TurnServer = undefined;
+    if (relay) {
+        const line = (try child_out.interface.takeDelimiter('\n')) orelse return error.PeerExited;
+        servers[0] = .{
+            .address = .{ .ip4 = .loopback(try std.fmt.parseInt(u16, line, 10)) },
+            .username = "rtc",
+            .password = "loopback",
+        };
+    }
+    const handle = try runtime.createPeer(.{
+        .certificate = certificate,
+        .seed = undefined,
+        .ice = .{ .turn_servers = if (relay) &servers else &.{} },
+        .sctp = .{ .interleaving = interleaving },
+    }, .{});
     const peer = runtime.peer(handle).?;
 
     var description: [16 * 1024]u8 = undefined;
@@ -71,6 +88,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
         _ = try peer.createChannel(.{ .label = "ReliableDataChannel" });
         _ = try peer.createChannel(.{ .label = "UnreliableDataChannel", .ordered = false, .max_retransmits = 0 });
         try peer.createOffer(runtime.now(), &w);
+        if (relay) try gatherRelay(&runtime, peer, &w, &description);
         try sendDescription(gpa, io, child.stdin.?, "offer", w.buffered());
         const answer = try readDescription(gpa, &child_out.interface);
         defer gpa.free(answer);
@@ -80,6 +98,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
         defer gpa.free(offer);
         try peer.setRemoteDescription(runtime.now(), .offer, offer);
         try peer.createAnswer(runtime.now(), &w);
+        if (relay) try gatherRelay(&runtime, peer, &w, &description);
         try sendDescription(gpa, io, child.stdin.?, "answer", w.buffered());
     }
 
@@ -152,6 +171,7 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
             },
             .ice_state => |state| std.debug.print("  ice {t}\n", .{state}),
             .connected => {
+                if (relay and peer.agent.selectedPath().?.relay == null) return error.DirectConnection;
                 negotiated = peer.stats().interleaving;
                 std.debug.print("  connected\n", .{});
             },
@@ -200,6 +220,19 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
         phase, reliable_echo.received, reliable_echo.sent, unreliable_echo.received, unreliable_echo.sent, peer.sendCharge().charged,
     });
     return error.Timeout;
+}
+
+fn gatherRelay(runtime: *rtc.Runtime, peer: *rtc.Peer, w: *Io.Writer, buffer: []u8) !void {
+    const deadline = runtime.now() + 5 * std.time.ns_per_s;
+    while (runtime.now() < deadline) {
+        try runtime.poll(20 * ms);
+        while (runtime.pollEvent()) |e| {
+            if (e.event != .candidate or e.event.candidate.kind != .relay) continue;
+            w.* = .fixed(buffer);
+            return peer.writeLocalDescription(w);
+        }
+    }
+    return error.NoRelayCandidate;
 }
 
 fn sendDescription(gpa: std.mem.Allocator, io: Io, stdin: Io.File, kind: []const u8, sdp: []const u8) !void {

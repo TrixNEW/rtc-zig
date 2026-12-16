@@ -46,6 +46,16 @@ stream reset, and a graceful SCTP and DTLS shutdown. Tested peers:
 | libdatachannel | v0.24.5, unpatched, Mbed TLS 3.6.7 | Not offered by the peer | Pass, both roles |
 | Chromium (libwebrtc, dcsctp) | Chrome for Testing 159.0.8154.6, headless | Only with the `WebRTC-DataChannelMessageInterleaving` field trial (`peer.mjs -interleaving`) | Pass, both roles, both modes |
 
+To test the rtc-zig TURN client with Pion, run the following commands from
+the repository root on a host with IPv4 loopback aliases. The server binds
+only to loopback and disallows non-loopback peers. The driver requires a
+relayed selected pair in both roles, then runs the same loss and echo checks.
+
+```sh
+(cd interop/pion && go build -o ../../pion-test .)
+zig build interop "-Dinterop-peer=./pion-test -turn"
+```
+
 Vanilla Minecraft Bedrock clients have not been tested. Their transport is
 libwebrtc, so Chromium is the closest available proxy, but NetherNet signaling
 and Bedrock's own configuration were not exercised.

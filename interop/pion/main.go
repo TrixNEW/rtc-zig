@@ -13,12 +13,14 @@ import (
 	"os"
 
 	"github.com/pion/ice/v4"
+	"github.com/pion/turn/v5"
 	"github.com/pion/webrtc/v4"
 )
 
 func main() {
 	role := flag.String("role", "answer", "offer or answer")
 	zeroChecksum := flag.Bool("zero-checksum", false, "negotiate RFC 9653 zero checksums")
+	relay := flag.Bool("turn", false, "require rtc-zig to connect through a loopback TURN server")
 	flag.Parse()
 
 	var settings webrtc.SettingEngine
@@ -27,6 +29,26 @@ func main() {
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetIPFilter(func(ip net.IP) bool { return ip.IsLoopback() })
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	if *relay {
+		addr := net.IPv4(127, 0, 0, 2)
+		listener, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		check(err)
+		server, err := turn.NewServer(turn.ServerConfig{
+			Realm: "test",
+			AuthHandler: func(r *turn.RequestAttributes) (string, []byte, bool) {
+				return "rtc", turn.GenerateAuthKey("rtc", "test", "loopback"), r.Username == "rtc"
+			},
+			PacketConnConfigs: []turn.PacketConnConfig{{
+				PacketConn:            listener,
+				PermissionHandler:     func(_ net.Addr, ip net.IP) bool { return ip.IsLoopback() },
+				RelayAddressGenerator: &turn.RelayAddressGeneratorStatic{RelayAddress: addr, Address: addr.String()},
+			}},
+		})
+		check(err)
+		defer server.Close()
+		settings.SetRemoteIPFilter(func(ip net.IP) bool { return ip.Equal(addr) })
+		fmt.Println(listener.LocalAddr().(*net.UDPAddr).Port)
+	}
 	api := webrtc.NewAPI(webrtc.WithSettingEngine(settings))
 
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
