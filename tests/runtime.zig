@@ -100,6 +100,35 @@ test "runtimes connect over loopback and exchange messages" {
     pair.b.destroyPeer(hb);
 }
 
+test "dedicated sockets honor port bounds and retire context with the peer" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const config: rtc.Peer.Config = .{ .certificate = &pair.certificate, .seed = undefined };
+    const occupied = pair.b.localAddress().getPort();
+    try testing.expectError(error.InvalidPortRange, pair.a.createPeer(config, .{ .dedicated_socket = true, .port_range_begin = occupied }));
+    try testing.expectError(error.AddressInUse, pair.a.createPeer(config, .{ .dedicated_socket = true, .port_range_begin = occupied, .port_range_end = occupied }));
+    var old: u8 = 1;
+    var new: u8 = 2;
+    const first = try pair.a.createPeer(config, .{ .dedicated_socket = true, .context = &old });
+    const port = pair.a.peerAddress(first).?.getPort();
+    try testing.expect(port != pair.a.localAddress().getPort());
+    pair.a.destroyPeer(first);
+    const next = try pair.a.createPeer(config, .{ .dedicated_socket = true, .context = &new, .port_range_begin = port, .port_range_end = port });
+    try testing.expectEqual(null, pair.a.peerAddress(first));
+    try testing.expectEqual(port, pair.a.peerAddress(next).?.getPort());
+    var buffer: [4096]u8 = undefined;
+    var offer: std.Io.Writer = .fixed(&buffer);
+    try pair.a.peer(next).?.createOffer(pair.a.now(), &offer);
+    try pair.a.poll(0);
+    const e = pair.a.pollEvent().?;
+    try testing.expectEqual(next, e.peer);
+    try testing.expectEqual(@as(?*anyopaque, &new), e.context);
+    try testing.expect(e.event == .candidate);
+    try testing.expect(pair.a.pollEvent().?.event == .gathering_complete);
+    try testing.expectEqual(null, pair.a.pollEvent());
+}
+
 const Trio = struct {
     threaded: std.Io.Threaded,
     certificate: rtc.Certificate,
@@ -109,6 +138,28 @@ const Trio = struct {
     /// Per client: the client peer, its server-side peer, and its channel.
     links: [2]struct { client: rtc.Runtime.Handle, server: rtc.Runtime.Handle, channel: rtc.Peer.Channel },
     received_on_server: [2]usize = .{ 0, 0 },
+
+    fn init(t: *Trio) !void {
+        t.threaded = .init(testing.allocator, .{});
+        errdefer t.threaded.deinit();
+        var prng = std.Random.DefaultPrng.init(31);
+        try t.certificate.generate(prng.random());
+        errdefer t.certificate.deinit();
+        const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
+        for (t.runtimes(), 0..) |rt, i| {
+            rt.init(testing.allocator, t.threaded.io(), .{ .bind = loopback }) catch |err| {
+                for (t.runtimes()[0..i]) |prev| prev.deinit();
+                return err;
+            };
+        }
+        t.received_on_server = .{ 0, 0 };
+    }
+
+    fn deinit(t: *Trio) void {
+        for (t.runtimes()) |rt| rt.deinit();
+        t.certificate.deinit();
+        t.threaded.deinit();
+    }
 
     fn runtimes(t: *Trio) [3]*rtc.Runtime {
         return .{ &t.server, &t.v, &t.m };
@@ -164,22 +215,33 @@ const Trio = struct {
     }
 };
 
+test "destroy immediately after abort sends the disconnect before releasing the route" {
+    var t: Trio = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.connect(&t.v, 0, false);
+    const link = t.links[0];
+    const client = t.v.peer(link.client).?;
+    const server = t.server.peer(link.server).?;
+    const start = t.v.now();
+    while (server.getState() != .connected or client.getState() != .connected) {
+        if (t.v.now() - start > 5 * std.time.ns_per_s) return error.Timeout;
+        try t.pump();
+    }
+    client.abort();
+    t.v.destroyPeer(link.client);
+    const aborted = t.server.now();
+    while (server.getState() != .closed and server.getState() != .failed) {
+        if (t.server.now() - aborted > std.time.ns_per_s) return error.Timeout;
+        try t.pump();
+    }
+}
+
 test "a spoofed check cannot steal another client's route" {
     var t: Trio = undefined;
-    t.threaded = .init(testing.allocator, .{});
-    defer t.threaded.deinit();
+    try t.init();
+    defer t.deinit();
     const io = t.threaded.io();
-    var prng = std.Random.DefaultPrng.init(31);
-    try t.certificate.generate(prng.random());
-    defer t.certificate.deinit();
-    const loopback: rtc.IpAddress = .{ .ip4 = .loopback(0) };
-    try t.server.init(testing.allocator, io, .{ .bind = loopback });
-    defer t.server.deinit();
-    try t.v.init(testing.allocator, io, .{ .bind = loopback });
-    defer t.v.deinit();
-    try t.m.init(testing.allocator, io, .{ .bind = loopback });
-    defer t.m.deinit();
-    t.received_on_server = .{ 0, 0 };
 
     try t.connect(&t.v, 0, true);
     try t.connect(&t.m, 1, false);
@@ -223,6 +285,38 @@ test "a spoofed check cannot steal another client's route" {
     try testing.expectEqual(@as(usize, 20), t.received_on_server[0]);
     try testing.expectEqual(@as(usize, 0), t.received_on_server[1]);
     try testing.expectEqual(rtc.Peer.State.connected, v.getState());
+}
+
+test "reusing a shared socket route requires the previous client to have gone silent" {
+    for ([_]bool{ true, false }) |vanished| {
+        var t: Trio = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.connect(&t.v, 0, true);
+        const start = t.server.now();
+        const first = t.v.peer(t.links[0].client).?;
+        while (first.getState() != .connected or t.server.peer(t.links[0].server).?.getState() != .connected) {
+            if (t.server.now() - start > 5 * std.time.ns_per_s) return error.Timeout;
+            try t.pump();
+        }
+        if (vanished) t.v.destroyPeer(t.links[0].client);
+        try t.connect(&t.v, 1, true);
+        const winner: usize = @intFromBool(vanished);
+        const peer = t.v.peer(t.links[winner].client).?;
+        const second = t.server.now();
+        while (t.server.now() - second < std.time.ns_per_s or peer.getState() != .connected) {
+            if (t.server.now() - second > 5 * std.time.ns_per_s) return error.Timeout;
+            try t.pump();
+        }
+        try testing.expectEqual(t.links[winner].server.index, t.routeOf(t.v.localAddress()).?);
+        if (vanished) try testing.expectEqual(.closed, t.server.peer(t.links[0].server).?.getState());
+        try peer.send(t.links[winner].channel, "winner", true);
+        while (t.received_on_server[winner] == 0) {
+            if (t.server.now() - second > 6 * std.time.ns_per_s) return error.Timeout;
+            try t.pump();
+        }
+        try testing.expectEqual(0, t.received_on_server[1 - winner]);
+    }
 }
 
 test "ICE-lite peers are refused on the shared socket" {

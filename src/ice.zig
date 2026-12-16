@@ -185,7 +185,7 @@ pub const Agent = struct {
     consent_at: u64 = 0,
     consent_expires: u64 = 0,
     last_response: u64 = 0,
-    consent_transactions: [2]stun.TransactionId = @splat(@splat(0)),
+    consent_transactions: [2]?stun.TransactionId = @splat(null),
 
     events: std.ArrayList(Event) = .empty,
 
@@ -310,6 +310,7 @@ pub const Agent = struct {
         a.pairs.clearRetainingCapacity();
         a.remote.clearRetainingCapacity();
         a.selected = null;
+        a.consent_transactions = @splat(null);
         a.nominate_at = null;
         a.remote_complete = false;
         a.remote_ufrag = .init(ufrag);
@@ -326,6 +327,7 @@ pub const Agent = struct {
 
     pub fn addRemoteCandidate(a: *Agent, candidate: Candidate) error{ OutOfMemory, TooManyCandidates }!void {
         if (candidate.kind == .prflx or !isUnicast(candidate.address)) return;
+        for (a.local.items) |local| if (local.address.eql(&candidate.address)) return;
         for (a.remote.items) |*existing| {
             if (existing.address.eql(&candidate.address)) {
                 if (existing.kind == .prflx) existing.* = candidate;
@@ -533,7 +535,7 @@ pub const Agent = struct {
         const base = a.baseIndex(socket, relay) orelse return;
         switch (m.class) {
             .request => try a.handleRequest(now, base, from, m, outbox),
-            .success, .failure => try a.handleResponse(now, base, from, m, outbox),
+            .success, .failure => try a.handleResponse(now, base, from, m),
             .indication => {},
         }
     }
@@ -713,7 +715,7 @@ pub const Agent = struct {
         outbox.commit(b.socket, to, len);
     }
 
-    fn handleResponse(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message, outbox: *net.Outbox) !void {
+    fn handleResponse(a: *Agent, now: u64, base: u8, from: IpAddress, m: *const stun.Message) !void {
         if (m.method != .binding or m.unknown_required) return;
 
         for (a.gathers.items) |*g| {
@@ -730,11 +732,13 @@ pub const Agent = struct {
         const pwd = if (a.remote_pwd) |p| p.slice() else return;
         if (!m.has_fingerprint or !m.verifyIntegrity(pwd)) return;
 
-        for (a.consent_transactions) |id| {
+        for (&a.consent_transactions) |*pending| {
+            const id = pending.* orelse continue;
             if (!std.mem.eql(u8, &id, &m.transaction_id)) continue;
             const index = a.selected orelse return;
             const p = a.pairs.items[index];
             if (m.class != .success or p.base != base or !a.remote.items[p.remote].address.eql(&from)) return;
+            pending.* = null;
             a.pairs.items[index].heard_at = now;
             a.refreshConsent(now);
             return;
@@ -757,9 +761,9 @@ pub const Agent = struct {
                 // Leave the role this check claimed, not the current one, or a
                 // second 487 for the same conflict flips back (RFC 8445 section 7.2.5.1).
                 if (a.role == pair.role) a.setRole(if (pair.role == .controlling) .controlled else .controlling);
+                // Retry through the paced checklist, never in a response loop.
                 pair.state = .waiting;
-                pair.attempts = 0;
-                try a.sendCheck(now, @intCast(index), outbox);
+                a.next_check_at = @max(a.next_check_at, now + @as(u64, a.config.check_interval_ms) * ms);
             } else {
                 pair.state = .failed;
                 a.checkFailure();
@@ -852,6 +856,7 @@ pub const Agent = struct {
             if (p.nominated and p.priority >= a.pairs.items[index].priority and now -| p.heard_at <= quiet_ms * ms) return;
         }
         a.selected = index;
+        a.consent_transactions = @splat(null);
         a.refreshConsent(now);
         a.consent_at = now + a.consentInterval();
         a.setState(.connected);
@@ -1036,11 +1041,13 @@ pub const Agent = struct {
         a.consent_at = now + a.consentInterval();
         const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
         const p = a.pairs.items[a.selected.?];
-        a.consent_transactions[1] = a.consent_transactions[0];
-        a.newTransaction(&a.consent_transactions[0]);
+        var id: stun.TransactionId = undefined;
+        a.newTransaction(&id);
         // Keeping the nomination on the selected pair's checks, as browsers
         // do, lets the controlled side follow us if our NAT rebinds.
-        try a.writeCheck(p.base, a.remote.items[p.remote].address, &a.consent_transactions[0], remote_ufrag, p.nominated, outbox);
+        try a.writeCheck(p.base, a.remote.items[p.remote].address, &id, remote_ufrag, p.nominated, outbox);
+        a.consent_transactions[1] = a.consent_transactions[0];
+        a.consent_transactions[0] = id;
     }
 
     pub fn close(a: *Agent, outbox: *net.Outbox) void {
@@ -1055,7 +1062,7 @@ fn isUnicast(address: IpAddress) bool {
     if (address.getPort() == 0) return false;
     return switch (address) {
         .ip4 => |ip| !std.mem.allEqual(u8, &ip.bytes, 0) and ip.bytes[0] < 224,
-        .ip6 => |ip| !std.mem.allEqual(u8, &ip.bytes, 0) and ip.bytes[0] != 0xff,
+        .ip6 => |ip| !std.mem.allEqual(u8, &ip.bytes, 0) and ip.bytes[0] != 0xff and std.Io.net.Ip4Address.fromIp6(ip) == null,
     };
 }
 
@@ -1288,6 +1295,56 @@ test "a second 487 for the same conflict keeps the new role" {
         const m = try stun.parse(builder.finish());
         try a.handleStun(0, net.host_ip4, null, a.remote.items[a.pairs.items[i].remote].address, &m, &out);
         try testing.expectEqual(Role.controlled, a.role);
+    }
+    try testing.expectEqual(0, drain(&out));
+    const interval = @as(u64, a.config.check_interval_ms) * ms;
+    try testing.expectEqual(interval, a.timeout().?);
+    try a.handleTimeout(interval, &out);
+    try testing.expectEqual(1, drain(&out));
+    try testing.expectEqual(2 * interval, a.timeout().?);
+}
+
+test "mapped and self candidates cannot consume the remote candidate budget" {
+    var seed = std.Random.DefaultPrng.init(19);
+    var a = Agent.init(testing.allocator, seed.random(), .{ .max_remote_candidates = 1 }, .controlled);
+    defer a.deinit();
+    const local: IpAddress = .{ .ip4 = .loopback(2000) };
+    try a.addHost(net.host_ip4, local);
+    var candidate = a.localCandidates()[0];
+    try a.addRemoteCandidate(candidate);
+    candidate.address = .{ .ip6 = .fromIp4(.loopback(2001)) };
+    try a.addRemoteCandidate(candidate);
+    try testing.expectEqual(0, a.remote.items.len);
+    candidate.address = .{ .ip4 = .loopback(2001) };
+    try a.addRemoteCandidate(candidate);
+    try testing.expectEqual(1, a.remote.items.len);
+}
+
+test "consent responses are single use and cannot cross ICE generations" {
+    var seed = std.Random.DefaultPrng.init(21);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    var t = try connectAgents(&a, &b, try IpAddress.parse("10.0.0.1", 1000), try IpAddress.parse("10.0.0.2", 2000), 0);
+    defer t.deinit();
+    _ = drain(&t.a_out);
+    _ = drain(&t.b_out);
+    for ([_]bool{ false, true }) |restart| {
+        t.now += std.time.ns_per_s;
+        try b.sendConsent(t.now, &t.b_out);
+        _ = try deliverFrom(t.now, &t.b_out, t.b_address, &a, &t.a_out);
+        var buffer: [net.max_datagram]u8 = undefined;
+        const response = try stun.parse(t.a_out.pop(&buffer).?.data);
+        if (restart) {
+            try b.setRemoteCredentials("newufrag", a.localPwd());
+        } else {
+            try b.handleStun(t.now, net.host_ip4, null, t.a_address, &response, &t.b_out);
+            try testing.expectEqual(t.now, b.last_response);
+        }
+        const expires = b.consent_expires;
+        try b.handleStun(t.now + ms, net.host_ip4, null, t.a_address, &response, &t.b_out);
+        try testing.expectEqual(expires, b.consent_expires);
     }
 }
 

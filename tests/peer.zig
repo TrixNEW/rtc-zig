@@ -448,6 +448,15 @@ test "ICE restart keeps the connection and consent alive" {
     try n.negotiate();
     try testing.expect(!std.mem.eql(u8, &old_ufrag_a, n.a.peer.agent.localUfrag()));
     try testing.expect(!std.mem.eql(u8, &old_ufrag_b, n.b.peer.agent.localUfrag()));
+    var line: [256]u8 = undefined;
+    const candidate = "candidate:alt 1 udp 100 10.0.0.2 50001 typ host generation 0 ufrag {s} network-cost 10";
+    const old_count = n.a.peer.agent.remote.items.len;
+    try testing.expectError(error.InvalidSdp, n.a.peer.addRemoteCandidate("candidate:alt 1 udp 100 10.0.0.2 50001 typ host ufrag"));
+    try testing.expectError(error.InvalidSdp, n.a.peer.addRemoteCandidate("candidate:alt 1 udp 100 10.0.0.2 50001 typ host ufrag oldgen ufrag newgen"));
+    try n.a.peer.addRemoteCandidate(try std.fmt.bufPrint(&line, candidate, .{&old_ufrag_b}));
+    try testing.expectEqual(old_count, n.a.peer.agent.remote.items.len);
+    try n.a.peer.addRemoteCandidate(try std.fmt.bufPrint(&line, candidate, .{n.b.peer.agent.localUfrag()}));
+    try testing.expectEqual(old_count + 1, n.a.peer.agent.remote.items.len);
     try deliversBothWays(&n, channels[0], "after restart");
 
     const until = n.now + 40 * std.time.ns_per_s;

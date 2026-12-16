@@ -28,7 +28,22 @@ const Runtime = @import("Runtime.zig");
 const Association = @import("sctp/Association.zig");
 const Allocator = std.mem.Allocator;
 
+pub const Notify = struct {
+    context: *anyopaque,
+    call: *const fn (*anyopaque) void,
+};
+
 pub const Options = struct {
+    /// Called without the connection lock, on the runtime thread, through detach.
+    /// Only wake the consumer here. Do not block or drive the runtime.
+    notify: ?Notify = null,
+    /// Upper bound on queued application messages, including the borrowed one.
+    receive_messages: u32 = std.math.maxInt(u32),
+    /// Drop partial-reliability messages that would use this reserve.
+    reliable_reserve_bytes: u32 = 0,
+    reliable_reserve_messages: u32 = 0,
+    /// When nonzero, grow the send ring on demand up to send_queue.
+    initial_send_queue: u32 = 0,
     /// Bytes of outgoing records on their way to the runtime's thread. SCTP's
     /// `send_buffer` is what bounds the backlog; this only bounds a burst.
     send_queue: u32 = 512 * 1024,
@@ -42,6 +57,7 @@ pub const Options = struct {
 };
 
 pub const SendError = error{
+    OutOfMemory,
     /// The channel's share of the buffers is used up; nothing was queued.
     WouldBlock,
     /// The peer has ended or been destroyed.
@@ -72,6 +88,12 @@ pub const Event = union(enum) {
 };
 
 pub const Stats = struct {
+    receive_pauses: u64,
+    dropped_unreliable: u64,
+    peak_messages: usize,
+    peak_bytes: usize,
+    ended: bool,
+    terminal_reason: ?Peer.CloseReason,
     /// Bytes the send queue uses, including a 16-byte header per message.
     queued: usize,
     /// Bytes SCTP holds until they are acknowledged.
@@ -210,7 +232,17 @@ mutex: std.Io.Mutex = .init,
 /// Null once the peer is destroyed; senders must not touch the runtime after.
 runtime: ?*Runtime,
 outbound: Ring,
+// pump reads a snapshot without the lock. A resize keeps just that allocation
+// alive until the reader commits its consumed span.
+reading: bool = false,
+retired: ?[]align(record_align) u8 = null,
 inbound: Ring,
+options: Options,
+messages: usize = 0,
+peak_messages: usize = 0,
+peak_bytes: usize = 0,
+receive_pauses: u64 = 0,
+dropped_unreliable: u64 = 0,
 /// Inbound bytes of the event `receive` last returned, released on the next call.
 borrowed: usize = 0,
 /// Indexed by channel slot.
@@ -228,7 +260,7 @@ receive_paused: bool = false,
 close_requested: bool = false,
 abort_requested: bool = false,
 /// The peer has ended; set before its `closed` reaches the queue.
-ended: bool = false,
+terminal_reason: ?Peer.CloseReason = null,
 send_blocked: bool = false,
 /// The runtime stopped forwarding because the receive queue was full.
 held: bool = false,
@@ -252,11 +284,14 @@ unacknowledged: std.atomic.Value(usize) = .init(0),
 /// Called by `Runtime.attach`, which owns one of the two references.
 pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Handle, peer: *const Peer, options: Options) !*Connection {
     if (options.receive_queue < recordSize(peer.config.max_message_size) + control_reserve) return error.ReceiveQueueTooSmall;
-    if (options.send_queue < recordSize(0)) return error.SendQueueTooSmall;
+    if (options.receive_messages == 0 or options.reliable_reserve_messages >= options.receive_messages or
+        options.reliable_reserve_bytes > options.receive_queue) return error.ReceiveQueueTooSmall;
+    const initial = if (options.initial_send_queue == 0) options.send_queue else @min(options.send_queue, options.initial_send_queue);
+    if (initial < recordSize(0)) return error.SendQueueTooSmall;
 
     const c = try allocator.create(Connection);
     errdefer allocator.destroy(c);
-    var outbound: Ring = try .init(allocator, options.send_queue);
+    var outbound: Ring = try .init(allocator, initial);
     errdefer outbound.deinit(allocator);
     var inbound: Ring = try .init(allocator, options.receive_queue);
     errdefer inbound.deinit(allocator);
@@ -274,6 +309,7 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
         .runtime = rt,
         .outbound = outbound,
         .inbound = inbound,
+        .options = options,
         .queues = queues,
         .sctp_charged = peer.sendCharge().charged,
         .handle = handle,
@@ -308,47 +344,96 @@ pub fn send(c: *Connection, channel: Peer.Channel, data: []const u8, binary: boo
 /// batch is admitted as a whole, so one larger than a channel can ever have
 /// accepted fails with `error.MessageTooLarge` rather than blocking forever.
 pub fn sendBatch(c: *Connection, channel: Peer.Channel, messages: []const []const u8, binary: bool) SendError!void {
+    return c.enqueue(channel, messages, binary);
+}
+
+pub const Parts = struct {
+    prefix: []const u8,
+    payload: []const u8,
+
+    fn size(m: Parts) usize {
+        return m.prefix.len +| m.payload.len;
+    }
+};
+
+/// Identical admission to sendBatch, with a separate header for each payload.
+pub fn sendBatchParts(c: *Connection, channel: Peer.Channel, messages: []const Parts, binary: bool) SendError!void {
+    return c.enqueue(channel, messages, binary);
+}
+
+fn parts(message: anytype) Parts {
+    return if (@TypeOf(message) == Parts) message else .{ .prefix = "", .payload = message };
+}
+
+fn enqueue(c: *Connection, channel: Peer.Channel, messages: anytype, binary: bool) SendError!void {
     var bytes: usize = 0;
     var cost: usize = 0;
     var records: usize = 0;
+    var largest: usize = 0;
     for (messages) |m| {
-        bytes +|= m.len;
-        cost +|= messageCost(m.len);
-        records +|= recordSize(m.len);
+        const len = parts(m).size();
+        if (len > std.math.maxInt(u32) - 4096) return error.MessageTooLarge;
+        largest = @max(largest, len);
+        bytes +|= len;
+        cost +|= messageCost(len);
+        records +|= recordSize(len);
     }
 
     c.lock();
     defer c.unlock();
-    if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
+    if (c.runtime == null or c.terminal_reason != null or c.close_requested or c.abort_requested) return error.Closed;
     const q = c.queueOf(channel) orelse return error.InvalidChannel;
-    for (messages) |m| {
-        if (c.remote_max_message != 0 and m.len > c.remote_max_message) return error.MessageTooLarge;
-    }
-    if (records > c.outbound.bytes.len or
+    if ((c.remote_max_message != 0 and largest > c.remote_max_message) or records > c.options.send_queue or
         cost > Association.largestAdmissible(c.limit) or
         (c.channel_limit != 0 and bytes > c.channel_limit)) return error.MessageTooLarge;
 
     const unsent = q.queued_bytes + q.sctp.unsent;
-    if (records > c.outbound.bytes.len - c.outbound.used or
-        !Association.admitsSend(c.limit, c.queued_cost + c.sctp_charged, q.queued_cost + q.sctp.charged, cost) or
+    if (!Association.admitsSend(c.limit, c.queued_cost + c.sctp_charged, q.queued_cost + q.sctp.charged, cost) or
         (c.channel_limit != 0 and bytes > c.channel_limit -| unsent)) return c.refuseLocked();
+    if (records > c.options.send_queue - c.outbound.used) return c.refuseLocked();
+    if (records > c.outbound.room() and c.outbound.bytes.len < std.mem.alignBackward(usize, c.options.send_queue, record_align)) {
+        try c.growLocked(records);
+    }
     // Wrap padding can still leave too little contiguous room, so reserve
     // every record before committing to any of them.
     const saved = .{ c.outbound.head, c.outbound.tail, c.outbound.used };
-    for (messages) |m| {
-        const record = c.outbound.reserve(recordSize(m.len)) orelse {
+    for (messages) |message| {
+        const m = parts(message);
+        const record = c.outbound.reserve(recordSize(m.size())) orelse {
             c.outbound.head, c.outbound.tail, c.outbound.used = saved;
             return c.refuseLocked();
         };
         const header: *Header = @ptrCast(record.ptr);
-        header.* = .{ .len = @intCast(m.len), .channel = channel, .kind = .message, .flags = .{ .binary = binary } };
-        @memcpy(record[@sizeOf(Header)..][0..m.len], m);
+        header.* = .{ .len = @intCast(m.size()), .channel = channel, .kind = .message, .flags = .{ .binary = binary } };
+        const body = record[@sizeOf(Header)..][0..m.size()];
+        @memcpy(body[0..m.prefix.len], m.prefix);
+        @memcpy(body[m.prefix.len..], m.payload);
     }
     q.queued_bytes += bytes;
     q.queued_cost += cost;
     c.queued_cost += cost;
     c.accepted += messages.len;
     c.scheduleLocked();
+}
+
+fn growLocked(c: *Connection, records: usize) !void {
+    const r = &c.outbound;
+    const capacity = @min(c.options.send_queue, @max(r.bytes.len *| 2, r.used + records));
+    var next: Ring = try .init(c.allocator, capacity);
+    next.used = r.used;
+    if (r.used != 0 and r.tail <= r.head) {
+        // Keep wrap padding in place relative to the head, so the snapshot's
+        // consumed span still names the same records after growth.
+        next.head = next.bytes.len - (r.bytes.len - r.head);
+        next.tail = r.tail;
+        @memcpy(next.bytes[next.head..], r.bytes[r.head..]);
+        @memcpy(next.bytes[0..r.tail], r.bytes[0..r.tail]);
+    } else {
+        @memcpy(next.bytes[0..r.used], r.bytes[r.head..][0..r.used]);
+        next.tail = r.used;
+    }
+    if (c.reading and c.retired == null) c.retired = r.bytes else r.deinit(c.allocator);
+    r.* = next;
 }
 
 fn refuseLocked(c: *Connection) SendError {
@@ -361,7 +446,7 @@ fn refuseLocked(c: *Connection) SendError {
 pub fn closeChannel(c: *Connection, channel: Peer.Channel) SendError!void {
     c.lock();
     defer c.unlock();
-    if (c.runtime == null or c.ended or c.close_requested) return error.Closed;
+    if (c.runtime == null or c.terminal_reason != null or c.close_requested or c.abort_requested) return error.Closed;
     if (c.queueOf(channel) == null) return error.InvalidChannel;
     const record = c.outbound.reserve(recordSize(0)) orelse return c.refuseLocked();
     const header: *Header = @ptrCast(record.ptr);
@@ -395,16 +480,23 @@ fn queueOf(c: *Connection, channel: Peer.Channel) ?*ChannelQueue {
     return if (q.tag == (@as(u32, channel.generation) << 1 | 1)) q else null;
 }
 
-/// The next event, or null when none is queued. The previous event's data
-/// is released.
+/// Excludes the event currently borrowed by the reader.
+pub fn hasPending(c: *Connection) bool {
+    c.lock();
+    defer c.unlock();
+    return c.inbound.used > c.borrowed or (c.close_reason != null and !c.close_returned);
+}
+
+/// Releases the previous event and borrows the next, if any.
 pub fn receive(c: *Connection) ?Event {
     c.lock();
     defer c.unlock();
     if (c.borrowed != 0) {
+        if (c.inbound.peek(0).?.header.kind == .message) c.messages -= 1;
         c.inbound.consume(c.borrowed);
         c.borrowed = 0;
         // Wake the runtime once half the queue is free, not for every message.
-        if (c.held and c.inbound.used <= c.inbound.bytes.len / 2 and c.runtime != null) {
+        if (c.held and c.inbound.used <= c.inbound.bytes.len / 2 and c.messages <= c.options.receive_messages / 2 and c.runtime != null) {
             c.held = false;
             c.scheduleLocked();
         }
@@ -472,6 +564,12 @@ pub fn stats(c: *Connection) Stats {
     c.lock();
     defer c.unlock();
     return .{
+        .receive_pauses = c.receive_pauses,
+        .dropped_unreliable = c.dropped_unreliable,
+        .peak_messages = c.peak_messages,
+        .peak_bytes = c.peak_bytes,
+        .ended = c.terminal_reason != null,
+        .terminal_reason = c.terminal_reason,
         .queued = c.outbound.used,
         .unacknowledged = c.unacknowledged.load(.acquire),
         .accepted = c.accepted,
@@ -495,6 +593,7 @@ pub fn wait(c: *Connection, token: Token, timeout: std.Io.Timeout) std.Io.Cancel
 }
 
 fn signal(c: *Connection) void {
+    if (c.options.notify) |notify| notify.call(notify.context);
     _ = c.sequence.fetchAdd(1, .seq_cst);
     if (c.waiters.load(.seq_cst) != 0) c.io.futexWake(u32, &c.sequence.raw, std.math.maxInt(u32));
 }
@@ -522,6 +621,7 @@ fn runTask(task: *Runtime.Task, rt: *Runtime) void {
 pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
     c.lock();
     const outbound = c.outbound;
+    c.reading = outbound.used != 0;
     const abort_requested = c.abort_requested;
     const paused = c.receive_paused;
     c.unlock();
@@ -536,7 +636,7 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
         const h = record.header;
         switch (h.kind) {
             .message => p.sendAdmitted(h.channel, record.payload, h.flags.binary) catch |err| switch (err) {
-                error.OutOfMemory => break,
+                error.OutOfMemory => return c.abortPeer(p),
                 error.InvalidState, error.MessageTooLarge => dropped += 1,
             },
             .close_channel => p.closeChannel(h.channel),
@@ -547,6 +647,7 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
 
     var wake = false;
     c.lock();
+    c.finishReadLocked();
     if (consumed != 0) {
         c.moveToSctpLocked(consumed);
         wake = c.send_blocked;
@@ -594,7 +695,14 @@ fn moveToSctpLocked(c: *Connection, span: usize) void {
     c.outbound.consume(span);
 }
 
+fn finishReadLocked(c: *Connection) void {
+    c.reading = false;
+    if (c.retired) |old| c.allocator.free(old);
+    c.retired = null;
+}
+
 fn dropQueuedLocked(c: *Connection) void {
+    c.finishReadLocked();
     c.abandoned += c.outbound.countMessages();
     c.outbound.consume(c.outbound.used);
     for (c.queues) |*q| {
@@ -629,6 +737,7 @@ fn abortPeer(c: *Connection, p: *Peer) void {
     p.abort();
     c.lock();
     c.dropQueuedLocked();
+    c.close_requested = true;
     c.abort_requested = false;
     c.unlock();
     syncPause(p, false);
@@ -654,8 +763,8 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     defer if (queued) c.signal();
     if (peerEnded(p)) {
         c.lock();
-        const newly = !c.ended;
-        c.ended = true;
+        const newly = c.terminal_reason == null;
+        c.terminal_reason = p.close_reason;
         c.unlock();
         if (newly) {
             p.resumeReceive();
@@ -664,8 +773,8 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     }
     while (true) {
         c.lock();
-        const room = c.inbound.room();
-        const paused = c.receive_paused and !c.ended;
+        const room = c.receiveRoom();
+        const paused = c.receive_paused and c.terminal_reason == null;
         c.unlock();
         if (room < control_reserve) {
             if (c.hold(room)) return null;
@@ -680,6 +789,18 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
         };
         switch (event) {
             .message => |m| {
+                if (c.options.reliable_reserve_messages != 0 or c.options.reliable_reserve_bytes != 0) {
+                    if (p.channelInfo(m.channel)) |info| {
+                        if (info.max_retransmits != null or info.max_lifetime_ms != null) {
+                            c.lock();
+                            const drop = c.messages >= c.options.receive_messages - c.options.reliable_reserve_messages or
+                                c.inbound.bytes.len - c.inbound.used - recordSize(m.data.len) < c.options.reliable_reserve_bytes;
+                            if (drop) c.dropped_unreliable +|= 1;
+                            c.unlock();
+                            if (drop) continue;
+                        }
+                    }
+                }
                 c.queue(.{ .len = @intCast(m.data.len), .channel = m.channel, .kind = .message, .flags = .{ .binary = m.binary } }, m.data, "");
                 queued = true;
             },
@@ -718,7 +839,7 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
             .closed => |reason| {
                 c.lock();
                 c.close_reason = reason;
-                c.ended = true;
+                c.terminal_reason = reason;
                 c.unlock();
                 queued = true;
                 return event;
@@ -728,12 +849,17 @@ pub fn forward(c: *Connection, p: *Peer) ?Peer.Event {
     }
 }
 
+fn receiveRoom(c: *Connection) usize {
+    return if (c.messages >= c.options.receive_messages) 0 else c.inbound.room();
+}
+
 /// Marks the runtime as waiting for the application to make room, unless
 /// it already has since `seen_room` was read; returns false to retry then.
 fn hold(c: *Connection, seen_room: usize) bool {
     c.lock();
     defer c.unlock();
-    if (c.inbound.room() != seen_room) return false;
+    if (c.receiveRoom() != seen_room) return false;
+    if (!c.held) c.receive_pauses +|= 1;
     c.held = true;
     return true;
 }
@@ -745,6 +871,11 @@ fn queue(c: *Connection, header: Header, first: []const u8, second: []const u8) 
     defer c.unlock();
     const record = c.inbound.reserve(recordSize(first.len + second.len)).?;
     const h: *Header = @ptrCast(record.ptr);
+    if (header.kind == .message) {
+        c.messages += 1;
+        c.peak_messages = @max(c.peak_messages, c.messages);
+        c.peak_bytes = @max(c.peak_bytes, c.inbound.used);
+    }
     h.* = header;
     @memcpy(record[@sizeOf(Header)..][0..first.len], first);
     @memcpy(record[@sizeOf(Header) + first.len ..][0..second.len], second);
@@ -756,8 +887,8 @@ pub fn detach(c: *Connection) void {
     c.lock();
     c.runtime = null;
     c.dropQueuedLocked();
-    if (c.close_reason == null) c.close_reason = .closed;
-    c.ended = true;
+    if (c.close_reason == null) c.close_reason = c.terminal_reason orelse .closed;
+    c.terminal_reason = c.close_reason;
     c.unlock();
     c.signal();
     c.release();
@@ -778,7 +909,20 @@ test "ring wraps records and never splits one" {
     @as(*Header, @ptrCast(wrapped.ptr)).* = .{ .len = 2 * record_align, .channel = no_channel, .kind = .message };
     try std.testing.expectEqual(@intFromPtr(ring.bytes.ptr), @intFromPtr(wrapped.ptr));
     try std.testing.expectEqual(@as(usize, 2), ring.countMessages());
-    ring.consume(ring.peek(0).?.span);
+    var c: Connection = undefined;
+    c.options = .{ .send_queue = 32 * record_align };
+    c.allocator = std.testing.allocator;
+    c.outbound = ring;
+    c.reading = true;
+    c.retired = null;
+    const snapshot = ring;
+    defer c.finishReadLocked();
+    try c.growLocked(three);
+    ring = c.outbound;
+    try c.growLocked(three);
+    ring = c.outbound;
+    try std.testing.expectEqual(@as(usize, 2), snapshot.countMessages());
+    ring.consume(snapshot.peek(0).?.span);
     const last = ring.peek(0).?;
     try std.testing.expectEqual(three + 2 * record_align, last.span);
     ring.consume(last.span);

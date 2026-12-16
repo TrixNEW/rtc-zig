@@ -264,6 +264,11 @@ fn validIceString(text: []const u8, min: usize) bool {
 
 /// Parses `candidate:...` with or without the `a=` prefix (RFC 8839 section 5.1).
 pub fn parseCandidate(text: []const u8) Error!ice.Candidate {
+    return (try parseTrickle(text)).candidate;
+}
+
+/// The optional ICE generation tag borrows the candidate line.
+pub fn parseTrickle(text: []const u8) Error!struct { candidate: ice.Candidate, ufrag: ?[]const u8 } {
     var line = std.mem.trim(u8, text, " \r\n");
     if (std.mem.startsWith(u8, line, "a=")) line = line[2..];
     if (!std.mem.startsWith(u8, line, "candidate:")) return error.InvalidSdp;
@@ -290,7 +295,14 @@ pub fn parseCandidate(text: []const u8) Error!ice.Candidate {
 
     var related_host: ?[]const u8 = null;
     var related_port: ?u16 = null;
+    var ufrag: ?[]const u8 = null;
     while (fields.next()) |key| {
+        if (std.ascii.eqlIgnoreCase(key, "ufrag")) {
+            if (ufrag != null) return error.InvalidSdp;
+            ufrag = fields.next() orelse return error.InvalidSdp;
+            if (!validIceString(ufrag.?, 4)) return error.InvalidSdp;
+            continue;
+        }
         const arg = fields.next() orelse break;
         if (std.mem.eql(u8, key, "raddr")) related_host = arg;
         if (std.mem.eql(u8, key, "rport")) related_port = std.fmt.parseInt(u16, arg, 10) catch null;
@@ -298,7 +310,7 @@ pub fn parseCandidate(text: []const u8) Error!ice.Candidate {
     if (related_host != null and related_port != null) {
         candidate.related = IpAddress.parse(related_host.?, related_port.?) catch null;
     }
-    return candidate;
+    return .{ .candidate = candidate, .ufrag = ufrag };
 }
 
 /// Writes the attribute value, without the `a=` prefix.
@@ -313,7 +325,17 @@ pub fn formatCandidate(c: *const ice.Candidate, w: *Writer) Writer.Error!void {
     }
 }
 
+pub const CandidatePolicy = enum {
+    /// Serialize all candidates gathered so far and advertise trickle support.
+    gathered,
+    /// Deliver all candidates separately through events.
+    trickle,
+    /// Signal a single description with a default candidate and no trickle.
+    complete,
+};
+
 pub const Local = struct {
+    candidate_policy: CandidatePolicy = .gathered,
     session_id: u64,
     session_version: u64,
     ice_ufrag: []const u8,
@@ -342,17 +364,22 @@ pub fn write(local: *const Local, w: *Writer) Writer.Error!void {
         rejected = rejected[1..];
     }
 
-    try w.writeAll("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n");
+    if (local.candidate_policy == .complete and local.candidates.len > 0) {
+        const host = local.candidates[0].address;
+        try w.print("m=application {d} UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN {s} ", .{ host.getPort(), if (host == .ip4) "IP4" else "IP6" });
+        try net.formatHost(host, w);
+        try w.writeAll("\r\n");
+    } else try w.writeAll("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n");
     try w.print("a=mid:{s}\r\na=ice-ufrag:{s}\r\na=ice-pwd:{s}\r\n", .{ local.mid, local.ice_ufrag, local.ice_pwd });
-    if (!local.ice_lite) try w.writeAll("a=ice-options:trickle\r\n");
+    if (!local.ice_lite and local.candidate_policy != .complete) try w.writeAll("a=ice-options:trickle\r\n");
     try w.print("a=fingerprint:{f}\r\na=setup:{t}\r\n", .{ &local.fingerprint, local.setup });
     try w.print("a=sctp-port:{d}\r\na=max-message-size:{d}\r\n", .{ local.sctp_port, local.max_message_size });
-    for (local.candidates) |*c| {
+    if (local.candidate_policy != .trickle) for (local.candidates) |*c| {
         try w.writeAll("a=");
         try formatCandidate(c, w);
         try w.writeAll("\r\n");
-    }
-    if (local.end_of_candidates) try w.writeAll("a=end-of-candidates\r\n");
+    };
+    if (local.candidate_policy == .complete or (local.candidate_policy == .gathered and local.end_of_candidates)) try w.writeAll("a=end-of-candidates\r\n");
 
     for (rejected) |*section| try writeRejected(section, w);
 }

@@ -43,6 +43,7 @@ const ms = std.time.ns_per_ms;
 
 pub const Config = struct {
     certificate: *dtls.Certificate,
+    candidate_policy: sdp.CandidatePolicy = .gathered,
     /// Seeds the peer's CSPRNG. Must come from a secure source in production,
     /// for example `std.Io.randomSecure`; tests may pass a fixed value.
     seed: [32]u8,
@@ -204,6 +205,7 @@ user: usize = 0,
 
 datagrams_sent: u64 = 0,
 datagrams_received: u64 = 0,
+last_authenticated_data: u64 = 0,
 bytes_sent: u64 = 0,
 bytes_received: u64 = 0,
 
@@ -308,6 +310,7 @@ pub fn createOffer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
     p.markDirty();
     p.agent.setRole(.controlling);
     try p.agent.gather(now);
+    p.advance(now);
     try p.writeLocalDescription(w);
 }
 
@@ -318,6 +321,7 @@ pub fn createAnswer(p: *Peer, now: u64, w: *std.Io.Writer) !void {
     p.local_kind = .answer;
     p.markDirty();
     try p.agent.gather(now);
+    p.advance(now);
     try p.writeLocalDescription(w);
 }
 
@@ -329,6 +333,7 @@ pub fn writeLocalDescription(p: *Peer, w: *std.Io.Writer) !void {
     };
     const local: sdp.Local = .{
         .session_id = p.session_id,
+        .candidate_policy = p.config.candidate_policy,
         .session_version = p.session_version,
         .ice_ufrag = p.agent.localUfrag(),
         .ice_pwd = p.agent.localPwd(),
@@ -424,10 +429,15 @@ fn dtlsMtu(p: *const Peer) u16 {
     return p.config.mtu - turn_overhead;
 }
 
-/// Adds a remote candidate from a trickled `candidate:` line.
+/// Apply the remote SDP before trickling. Ignore candidates tagged for
+/// another ICE generation. Untagged lines must be ordered by signaling.
 pub fn addRemoteCandidate(p: *Peer, line: []const u8) !void {
-    const candidate = try sdp.parseCandidate(line);
-    try p.agent.addRemoteCandidate(candidate);
+    const trickle = try sdp.parseTrickle(line);
+    if (trickle.ufrag) |ufrag| {
+        if (!p.has_remote) return error.InvalidState;
+        if (!std.mem.eql(u8, p.remote.ice_ufrag, ufrag)) return;
+    }
+    try p.agent.addRemoteCandidate(trickle.candidate);
     p.markDirty();
 }
 
@@ -481,6 +491,7 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
             while (true) {
                 const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);
                 const packet = record orelse break;
+                p.last_authenticated_data = now;
                 if (p.has_association) p.association.handlePacket(now, packet) catch {};
             }
         },
@@ -512,7 +523,7 @@ fn replayEarly(p: *Peer, now: u64) void {
 fn checkAssociation(p: *Peer) void {
     if (!p.has_association) return;
     const reason = p.association.close_reason orelse return;
-    if (p.state == .closing or reason == .shutdown) {
+    if (reason == .shutdown) {
         p.finish(.closed);
     } else {
         p.fail(.sctp_failed);
@@ -571,7 +582,7 @@ pub fn timeout(p: *const Peer) ?u64 {
 
 pub fn handleTimeout(p: *Peer, now: u64) void {
     if (p.state == .closed or p.state == .failed) return;
-    if (p.close_deadline) |at| if (now >= at) return p.abort();
+    if (p.close_deadline) |at| if (now >= at) return p.fail(.timeout);
     if (p.state != .connected) if (p.connect_deadline) |at| if (now >= at) return p.fail(.timeout);
 
     p.agent.handleTimeout(now, &p.outbox) catch {};

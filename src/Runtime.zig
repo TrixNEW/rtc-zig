@@ -62,6 +62,7 @@ pub const Handle = packed struct(u64) {
 };
 
 pub const Event = struct {
+    context: ?*anyopaque = null,
     peer: Handle,
     /// Message data is borrowed until the next `pollEvent` or `poll`.
     event: Peer.Event,
@@ -99,6 +100,7 @@ const RouteKey = struct {
 };
 
 const Slot = struct {
+    context: ?*anyopaque = null,
     peer: ?*Peer = null,
     generation: u32 = 0,
     timer_at: ?u64 = null,
@@ -107,6 +109,7 @@ const Slot = struct {
     /// Still routed while the peer answers its pre-restart credentials.
     previous_ufrag: ?[8]u8 = null,
     routes: std.ArrayList(RouteKey) = .empty,
+    claim: ?struct { owner: Handle, started: u64, next: u64, checks: u8 = 0 } = null,
     dedicated: ?*Endpoint = null,
     relays: [max_relays_per_peer]?*Endpoint = @splat(null),
     /// Sharded runtimes only: bound to the shared port and connected to the
@@ -126,7 +129,12 @@ pub const Task = struct {
 };
 
 pub const PeerOptions = struct {
+    /// Returned verbatim on events for this handle.
+    context: ?*anyopaque = null,
     dedicated_socket: bool = false,
+    /// Inclusive UDP port range for dedicated sockets, or zero for ephemeral.
+    port_range_begin: u16 = 0,
+    port_range_end: u16 = 0,
 };
 
 const Timer = struct {
@@ -154,7 +162,7 @@ routes: std.AutoHashMapUnmanaged(RouteKey, u32) = .empty,
 ufrags: std.AutoHashMapUnmanaged([8]u8, u32) = .empty,
 /// Binding requests sent on the shared socket, so their responses reach the
 /// right peer before the address is a verified route.
-transactions: std.AutoHashMapUnmanaged(stun.TransactionId, u32) = .empty,
+transactions: std.AutoHashMapUnmanaged(stun.TransactionId, Handle) = .empty,
 transaction_order: std.Deque(stun.TransactionId) = .empty,
 poller: udp.Poller,
 timers: std.PriorityQueue(Timer, void, Timer.order) = .empty,
@@ -343,8 +351,17 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
     errdefer if (dedicated) |e| rt.removeEndpoint(e);
     if (options.dedicated_socket) {
         var bind = rt.config.bind;
-        bind.setPort(0);
-        dedicated = try rt.addEndpoint(bind, .{ .dual_stack = rt.dual_stack }, 0, rt.shared.id);
+        if ((options.port_range_begin == 0) != (options.port_range_end == 0) or
+            options.port_range_begin > options.port_range_end) return error.InvalidPortRange;
+        var port = options.port_range_begin;
+        while (true) : (port += 1) {
+            bind.setPort(port);
+            dedicated = rt.addEndpoint(bind, .{ .dual_stack = rt.dual_stack }, 0, rt.shared.id) catch |err| {
+                if (err == error.AddressInUse and port < options.port_range_end) continue;
+                return err;
+            };
+            break;
+        }
     }
     const port = (if (dedicated) |e| e.socket.local else rt.shared.socket.local).getPort();
     for (rt.host_addresses.items) |host| {
@@ -366,6 +383,7 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
         break :blk @as(u32, @intCast(rt.slots.items.len - 1));
     };
     const slot = &rt.slots.items[index];
+    slot.context = options.context;
     slot.peer = p;
     slot.dedicated = dedicated;
     if (dedicated) |e| e.owner = index;
@@ -392,17 +410,29 @@ pub fn peer(rt: *Runtime, handle: Handle) ?*Peer {
     return slot.peer;
 }
 
+/// Bound address of the host socket serving this peer.
+pub fn peerAddress(rt: *Runtime, handle: Handle) ?IpAddress {
+    _ = rt.peer(handle) orelse return null;
+    return (rt.slots.items[handle.index].dedicated orelse rt.shared).socket.local;
+}
+
 /// Frees the peer at once. Call `Peer.close` and wait for its `closed`
 /// event first to let the remote know.
 pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     const p = rt.peer(handle) orelse return;
     const slot = &rt.slots.items[handle.index];
+    // Abort and destruction can arrive in the same inbox drain, before flush.
+    if (p.getState() == .closed or p.getState() == .failed) {
+        rt.drainTransmits(rt.now(), handle.index, p);
+        rt.sendOutgoing();
+    }
     if (slot.connection) |c| c.detach();
     slot.connection = null;
     for (slot.routes.items) |key| {
         if (rt.routes.get(key) == handle.index) _ = rt.routes.remove(key);
     }
     slot.routes.clearAndFree(rt.allocator);
+    slot.claim = null;
     rt.forgetUfrag(handle.index, slot.ufrag);
     if (slot.previous_ufrag) |previous| rt.forgetUfrag(handle.index, previous);
     slot.previous_ufrag = null;
@@ -500,7 +530,7 @@ pub fn poll(rt: *Runtime, timeout_ns: ?u64) !void {
     if (rt.timer_retry) deadline = @min(deadline orelse std.math.maxInt(u64), current + 10 * std.time.ns_per_ms);
 
     var wait: ?u64 = if (deadline) |d| d -| current else null;
-    if (rt.inbox.load(.monotonic) != null) wait = 0;
+    if (rt.inbox.load(.acquire) != null or rt.event_cursor < rt.eventful.items.len or rt.events_overflow) wait = 0;
     var ready: [64]usize = undefined;
     const count = rt.poller.wait(wait, &ready);
     // Endpoints are only removed outside this loop, so every token is still live.
@@ -560,31 +590,35 @@ fn route(rt: *Runtime, current: u64, e: *Endpoint, wire_from: IpAddress, data: [
             if (username.len < 9 or username[8] != ':') return;
             break :blk rt.ufrags.get(username[0..8].*) orelse return;
         }
-        if (rt.transactions.fetchRemove(m.transaction_id)) |entry| break :blk entry.value;
+        if (rt.transactions.fetchRemove(m.transaction_id)) |entry| {
+            _ = rt.peer(entry.value) orelse return;
+            break :blk entry.value.index;
+        }
         break :blk owner orelse return;
     } else owner orelse return;
 
     const p = rt.slots.items[index].peer orelse return;
     p.handleReceive(current, socket, from, data);
     // Only a return path the peer verified with its own check may own a route.
-    if (owner != index and p.agent.isVerified(socket, null, from)) rt.addRoute(index, from);
+    if (owner != index and p.agent.isVerified(socket, null, from)) rt.addRoute(current, index, from);
     p.markDirty();
 }
 
 fn rememberTransaction(rt: *Runtime, index: u32, data: []const u8) void {
     if (data.len < stun.header_len or !stun.isStun(data) or data[0] != 0 or data[1] != 1) return;
     const id = data[8..20].*;
+    const handle: Handle = .{ .index = index, .generation = rt.slots.items[index].generation };
     if (rt.transactions.getPtr(id)) |owner| {
         // A retransmission reuses its ID; queuing it again would let the
         // older copy evict the entry still in use.
-        owner.* = index;
+        owner.* = handle;
         return;
     }
     if (rt.transaction_order.len >= max_transactions) {
         const oldest = rt.transaction_order.popFront().?;
         _ = rt.transactions.remove(oldest);
     }
-    rt.transactions.put(rt.allocator, id, index) catch return;
+    rt.transactions.put(rt.allocator, id, handle) catch return;
     rt.transaction_order.pushBack(rt.allocator, id) catch {
         _ = rt.transactions.remove(id);
     };
@@ -617,17 +651,45 @@ fn trackUfrag(rt: *Runtime, index: u32, p: *Peer) void {
     }
 }
 
-fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
+/// A reused NAT mapping needs fresh proof from the new endpoint and
+/// silence from the previous one across repeated ICE consent checks.
+fn canReplace(slot: *Slot, owner: Handle, other: *Peer, current: u64, address: IpAddress) bool {
+    const p = slot.peer.?;
+    const path = p.agent.selectedPath() orelse return false;
+    if (p.getState() != .connecting or path.relay != null or !path.remote.eql(&address) or
+        p.agent.last_response != current) return false;
+    if (slot.claim == null or slot.claim.?.owner != owner)
+        slot.claim = .{ .owner = owner, .started = current, .next = current };
+    const claim = &slot.claim.?;
+    if (@max(other.agent.last_response, other.last_authenticated_data) >= claim.started or current < claim.next) return false;
+    if (claim.checks == 3) return true;
+    claim.checks += 1;
+    claim.next = current + 250 * std.time.ns_per_ms;
+    other.agent.consent_at = current;
+    other.markDirty();
+    p.agent.consent_at = claim.next;
+    return false;
+}
+
+fn addRoute(rt: *Runtime, current: u64, index: u32, address: IpAddress) void {
     const key: RouteKey = .of(address);
     const slot = &rt.slots.items[index];
     const entry = rt.routes.getOrPut(rt.allocator, key) catch return;
+    var displaced: ?*Peer = null;
     if (entry.found_existing) {
         const owner = entry.value_ptr.*;
         if (owner == index) return;
-        // A live connection keeps its address; one that has ended gives it up.
-        if (rt.slots.items[owner].peer) |other| switch (other.getState()) {
+        const incumbent = &rt.slots.items[owner];
+        if (incumbent.peer) |other| switch (other.getState()) {
             .closed, .failed => {},
-            else => return,
+            else => {
+                const old = other.agent.selectedPath() orelse return;
+                if (old.relay == null and old.remote.eql(&address)) {
+                    const handle: Handle = .{ .index = owner, .generation = incumbent.generation };
+                    if (!canReplace(slot, handle, other, current, address)) return;
+                    displaced = other;
+                }
+            },
         };
     }
     if (slot.routes.items.len >= max_routes_per_peer) {
@@ -640,6 +702,8 @@ fn addRoute(rt: *Runtime, index: u32, address: IpAddress) void {
         return;
     };
     entry.value_ptr.* = index;
+    slot.claim = null;
+    if (displaced) |other| other.abort();
 }
 
 fn fireTimers(rt: *Runtime, current: u64) void {
@@ -737,6 +801,13 @@ fn drainTransmits(rt: *Runtime, current: u64, index: u32, p: *Peer) void {
             rt.relayEndpoint(index, t.socket, t.to) catch continue
         else
             rt.slots.items[index].dedicated orelse rt.shared;
+        // ICE can challenge a reused mapping, but DTLS must not cross sessions.
+        // In particular, never send the displaced peer's alerts to its successor.
+        if (endpoint == rt.shared and !stun.isStun(t.data)) {
+            if (rt.routes.get(.of(t.to))) |owner| {
+                if (owner != index) continue;
+            }
+        }
         if (rt.outgoing_count > 0 and endpoint != rt.outgoing_endpoint) {
             // A batch goes out through one socket; move this datagram into the next one.
             rt.sendOutgoing();
@@ -811,7 +882,7 @@ pub fn pollEvent(rt: *Runtime) ?Event {
         const index = rt.eventful.items[rt.event_cursor];
         const slot = &rt.slots.items[index];
         if (slot.peer) |p| {
-            if (nextEvent(slot, p)) |event| return .{ .peer = .{ .index = index, .generation = slot.generation }, .event = event };
+            if (nextEvent(slot, p)) |event| return .{ .context = slot.context, .peer = .{ .index = index, .generation = slot.generation }, .event = event };
         }
         slot.has_events = false;
         rt.event_cursor += 1;
@@ -821,7 +892,7 @@ pub fn pollEvent(rt: *Runtime) ?Event {
     if (rt.events_overflow) {
         for (rt.slots.items, 0..) |*slot, index| {
             const p = slot.peer orelse continue;
-            if (nextEvent(slot, p)) |event| return .{ .peer = .{ .index = @intCast(index), .generation = slot.generation }, .event = event };
+            if (nextEvent(slot, p)) |event| return .{ .context = slot.context, .peer = .{ .index = @intCast(index), .generation = slot.generation }, .event = event };
         }
         rt.events_overflow = false;
     }

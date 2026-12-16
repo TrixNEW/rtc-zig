@@ -385,7 +385,7 @@ test "close gives up on a remote that stops reading" {
     try testing.expect(w.ca.stats().unacknowledged > 0);
     w.ca.close();
     const result = try drainUntilClosed(w.ca, 0, 60);
-    try testing.expectEqual(rtc.Peer.CloseReason.closed, result.reason);
+    try testing.expectEqual(rtc.Peer.CloseReason.timeout, result.reason);
 }
 
 /// Reads everything `c` receives until `stop` is set.
@@ -473,4 +473,40 @@ test "batches no channel could ever hold, and the channel limit" {
     try w.ca.send(w.unreliable, &part, true);
     try testing.expect(w.ca.stats().refused >= 1);
     try testing.expectEqual(accepted + 1, w.ca.stats().accepted);
+}
+
+test "prefixed batches grow on demand, wake consumers and roll back on refusal" {
+    const Counter = struct {
+        fn notify(ctx: *anyopaque) void {
+            const count: *std.atomic.Value(u32) = @ptrCast(@alignCast(ctx));
+            _ = count.fetchAdd(1, .monotonic);
+        }
+    };
+    var calls: std.atomic.Value(u32) = .init(0);
+    var w: World = undefined;
+    try w.init(.{ .send_queue = 128, .initial_send_queue = 16, .receive_messages = 1, .notify = .{ .context = &calls, .call = Counter.notify } });
+    defer w.deinit();
+    try waitOpen(w.ca, w.unreliable);
+    const batch = [_]rtc.Connection.Parts{
+        .{ .prefix = "1", .payload = "hello" }, .{ .prefix = "0", .payload = "world" },
+    };
+    try testing.expectError(error.MessageTooLarge, w.ca.sendBatchParts(w.reliable, &(batch ++ batch ++ batch), true));
+    try testing.expectEqual(0, w.ca.stats().accepted);
+    try w.ca.sendBatchParts(w.reliable, &batch, true);
+    const deadline = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(5));
+    var received: usize = 0;
+    while (received < 2) {
+        const t = w.cb.prepare();
+        if (w.cb.receive()) |e| {
+            if (e == .message) {
+                try testing.expectEqualStrings(if (received == 0) "1hello" else "0world", e.message.data);
+                received += 1;
+            }
+            continue;
+        }
+        if (std.Io.Timestamp.now(w.io(), .awake).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try w.cb.wait(t, .{ .deadline = .{ .raw = deadline, .clock = .awake } });
+    }
+    try testing.expect(calls.load(.monotonic) > 0);
+    try testing.expectEqual(1, w.cb.stats().peak_messages);
 }
