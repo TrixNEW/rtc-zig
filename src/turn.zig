@@ -86,6 +86,7 @@ pub const Client = struct {
     nonce: Text = .{},
     key: ?[16]u8 = null,
     refresh_at: u64 = 0,
+    expires_at: u64 = std.math.maxInt(u64),
 
     permissions: std.ArrayList(Permission) = .empty,
     requests: std.ArrayList(Request) = .empty,
@@ -108,6 +109,7 @@ pub const Client = struct {
             if (next == null or r.retransmit_at < next.?) next = r.retransmit_at;
         }
         if (c.state != .allocated) return next;
+        next = earliest(next, c.expires_at);
         // A refresh already in flight is covered by its retransmission time.
         if (!c.pending(.refresh, 0)) next = earliest(next, c.refresh_at);
         for (c.permissions.items, 0..) |p, i| {
@@ -121,8 +123,13 @@ pub const Client = struct {
         return if (current) |value| @min(value, at) else at;
     }
 
+    fn active(c: *Client, now: u64) bool {
+        if (c.state == .allocated and now >= c.expires_at) c.state = .failed;
+        return c.state != .failed and c.state != .closed;
+    }
+
     pub fn handleTimeout(c: *Client, now: u64, outbox: *net.Outbox) !void {
-        if (c.state == .failed or c.state == .closed) return;
+        if (!c.active(now)) return;
         if (!c.started) {
             c.started = true;
             try c.request(now, .allocate, 0, outbox);
@@ -167,6 +174,7 @@ pub const Client = struct {
     fn requestAgain(c: *Client, now: u64, from: Request, outbox: *net.Outbox) !void {
         var r: Request = .{ .kind = from.kind, .transaction = undefined, .permission = from.permission, .stale_nonces = from.stale_nonces };
         c.random.bytes(&r.transaction);
+        errdefer c.fail(now, r);
         try c.requests.append(c.allocator, r);
         // A send that fails is retried by the retransmit timer, which gives up in the end.
         c.send(now, &c.requests.items[c.requests.items.len - 1], outbox) catch {};
@@ -194,6 +202,10 @@ pub const Client = struct {
                 try b.addXorAddress(.xor_peer_address, p.peer);
             },
         }
+        try c.finishRequest(&b, outbox);
+    }
+
+    fn finishRequest(c: *Client, b: *stun.Builder, outbox: *net.Outbox) !void {
         if (c.key) |key| {
             try b.add(.username, c.server.username);
             try b.add(.realm, c.realm.slice());
@@ -205,6 +217,7 @@ pub const Client = struct {
     }
 
     pub fn handleResponse(c: *Client, now: u64, m: *const stun.Message, outbox: *net.Outbox) !void {
+        if (!c.active(now)) return;
         if (m.class != .success and m.class != .failure) return;
         const index = for (c.requests.items, 0..) |r, i| {
             if (std.mem.eql(u8, &r.transaction, &m.transaction_id)) break i;
@@ -237,13 +250,17 @@ pub const Client = struct {
         if (!authenticated) return;
 
         switch (r.kind) {
-            .allocate => {
-                c.relayed = m.xor_relayed_address orelse return c.fail(now, r);
-                c.mapped = m.xor_mapped_address;
+            .allocate, .refresh => {
+                const lifetime: u64 = m.lifetime orelse 600;
+                if (lifetime == 0) return c.fail(now, r);
+                if (r.kind == .allocate) {
+                    c.relayed = m.xor_relayed_address orelse return c.fail(now, r);
+                    c.mapped = m.xor_mapped_address;
+                }
                 c.state = .allocated;
-                c.refresh_at = now + refreshDelay(m.lifetime orelse 600);
+                c.expires_at = now + lifetime * s;
+                c.refresh_at = c.expires_at - @min(60 * s, lifetime * s / 2);
             },
-            .refresh => c.refresh_at = now + refreshDelay(m.lifetime orelse 600),
             .permission => {
                 const p = &c.permissions.items[r.permission];
                 p.installed = true;
@@ -274,10 +291,6 @@ pub const Client = struct {
         }
     }
 
-    fn refreshDelay(lifetime: u32) u64 {
-        return @as(u64, @max(lifetime, 120) - 60) * s;
-    }
-
     fn permissionFor(c: *Client, now: u64, peer: IpAddress, outbox: *net.Outbox) !?u8 {
         for (c.permissions.items, 0..) |p, i| {
             if (!net.sameHost(p.peer, peer) or p.peer.getPort() != peer.getPort()) continue;
@@ -299,7 +312,7 @@ pub const Client = struct {
     /// Binds a channel to `peer` so data uses 4-byte ChannelData framing
     /// instead of Send indications.
     pub fn bindChannel(c: *Client, now: u64, peer: IpAddress, outbox: *net.Outbox) !void {
-        if (c.state != .allocated) return;
+        if (!c.active(now) or c.state != .allocated) return;
         const index = (try c.permissionFor(now, peer, outbox)) orelse return;
         const p = &c.permissions.items[index];
         if (p.channel != null or p.channel_refused) return;
@@ -309,7 +322,7 @@ pub const Client = struct {
 
     /// Queues a control datagram for `peer` through the allocation.
     pub fn sendTo(c: *Client, now: u64, peer: IpAddress, data: []const u8, outbox: *net.Outbox) !void {
-        if (c.state != .allocated) return;
+        if (!c.active(now) or c.state != .allocated) return;
         // Permissions are installed lazily, so the server may drop the first
         // few checks; ICE retransmits them.
         _ = try c.permissionFor(now, peer, outbox);
@@ -386,22 +399,104 @@ pub const Client = struct {
             return;
         }
         c.state = .closed;
-        const key = c.key orelse return;
         var transaction: stun.TransactionId = undefined;
         c.random.bytes(&transaction);
         const space = outbox.reserve(c.allocator, net.max_datagram) catch return;
         var b = stun.Builder.init(space, .refresh, .request, &transaction) catch return;
         b.addU32(.lifetime, 0) catch return;
-        b.add(.username, c.server.username) catch return;
-        b.add(.realm, c.realm.slice()) catch return;
-        b.add(.nonce, c.nonce.slice()) catch return;
-        b.addIntegrity(&key) catch return;
-        b.addFingerprint() catch return;
-        outbox.commit(c.socket, c.server.address, b.finish().len);
+        c.finishRequest(&b, outbox) catch return;
     }
 };
 
 const testing = std.testing;
+
+test "allocation and refresh cannot stall when queueing a request fails" {
+    var prng = std.Random.DefaultPrng.init(4);
+    for ([_]bool{ false, true }) |refresh| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        var c = Client.init(failing.allocator(), prng.random(), net.first_relay, .{
+            .address = .{ .ip4 = .loopback(3478) },
+            .username = "",
+            .password = "",
+        });
+        defer c.deinit();
+        var outbox: net.Outbox = .init(1);
+        defer outbox.deinit(failing.allocator());
+        if (refresh) {
+            c.started = true;
+            c.state = .allocated;
+        }
+        try testing.expectError(error.OutOfMemory, c.handleTimeout(0, &outbox));
+        try testing.expectEqual(.failed, c.state);
+        try testing.expectEqual(null, c.timeout());
+    }
+}
+
+test "short TURN allocations renew before expiry and cannot outlive a lost or zero refresh" {
+    var prng = std.Random.DefaultPrng.init(5);
+    const Outcome = enum { deleted, expired, late };
+    for ([_]Outcome{ .deleted, .expired, .late }) |outcome| {
+        var c = Client.init(testing.allocator, prng.random(), net.first_relay, .{
+            .address = .{ .ip4 = .loopback(3478) },
+            .username = "",
+            .password = "",
+        });
+        defer c.deinit();
+        var outbox: net.Outbox = .init(8);
+        defer outbox.deinit(testing.allocator);
+        try c.handleTimeout(0, &outbox);
+        try c.handleResponse(0, &.{
+            .bytes = "",
+            .method = .allocate,
+            .class = .success,
+            .transaction_id = c.requests.items[0].transaction,
+            .xor_relayed_address = .{ .ip4 = .loopback(5000) },
+            .lifetime = 1,
+        }, &outbox);
+        try testing.expectEqual(500 * ms, c.timeout().?);
+        try c.handleTimeout(500 * ms, &outbox);
+        const id = c.requests.items[0].transaction;
+        if (outcome != .deleted) {
+            try c.handleTimeout(750 * ms, &outbox);
+            try testing.expectEqual(s, c.timeout().?);
+            if (outcome == .expired) try c.handleTimeout(s, &outbox);
+        }
+        try c.handleResponse(if (outcome == .deleted) 600 * ms else s + ms, &.{
+            .bytes = "",
+            .method = .refresh,
+            .class = .success,
+            .transaction_id = id,
+            .lifetime = if (outcome == .deleted) 0 else 600,
+        }, &outbox);
+        try testing.expectEqual(.failed, c.state);
+        try testing.expectEqual(null, c.timeout());
+    }
+}
+
+test "deallocation releases both anonymous and authenticated TURN allocations once" {
+    var prng = std.Random.DefaultPrng.init(6);
+    for ([_]bool{ false, true }) |authenticated| {
+        var c = Client.init(testing.allocator, prng.random(), net.first_relay, .{
+            .address = .{ .ip4 = .loopback(3478) },
+            .username = "user",
+            .password = "pass",
+        });
+        defer c.deinit();
+        var outbox: net.Outbox = .init(2);
+        defer outbox.deinit(testing.allocator);
+        c.state = .allocated;
+        if (authenticated) c.key = @splat(1);
+        c.deallocate(&outbox);
+        c.deallocate(&outbox);
+        var buffer: [net.max_datagram]u8 = undefined;
+        const message = try stun.parse(outbox.pop(&buffer).?.data);
+        try testing.expectEqual(.refresh, message.method);
+        try testing.expectEqual(0, message.lifetime.?);
+        try testing.expectEqual(authenticated, message.integrity_offset != null);
+        if (c.key) |key| try testing.expect(message.verifyIntegrity(&key));
+        try testing.expect(outbox.isEmpty());
+    }
+}
 
 test "refreshes in flight do not leave timers in the past" {
     var prng = std.Random.DefaultPrng.init(1);
