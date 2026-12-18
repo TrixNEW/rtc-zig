@@ -249,6 +249,7 @@ borrowed: usize = 0,
 queues: []ChannelQueue,
 /// Sum of `queued_cost` over `queues`.
 queued_cost: usize = 0,
+unacknowledged: usize = 0,
 /// The runtime's last look at SCTP's whole charge, like `ChannelQueue.sctp`.
 sctp_charged: usize = 0,
 accepted: u64 = 0,
@@ -279,7 +280,6 @@ scheduled: std.atomic.Value(bool) = .init(false),
 task: Runtime.Task = .{ .run = runTask },
 sequence: std.atomic.Value(u32) = .init(0),
 waiters: std.atomic.Value(u32) = .init(0),
-unacknowledged: std.atomic.Value(usize) = .init(0),
 
 /// Called by `Runtime.attach`, which owns one of the two references.
 pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Handle, peer: *const Peer, options: Options) !*Connection {
@@ -312,6 +312,7 @@ pub fn create(allocator: Allocator, io: std.Io, rt: *Runtime, handle: Runtime.Ha
         .options = options,
         .queues = queues,
         .sctp_charged = peer.sendCharge().charged,
+        .unacknowledged = peer.stats().bytes_unacknowledged,
         .handle = handle,
         .limit = peer.config.sctp.send_buffer,
         .channel_limit = options.channel_limit,
@@ -552,9 +553,10 @@ fn setPaused(c: *Connection, paused: bool) void {
 /// Bytes accepted by `send` that the remote has not acknowledged yet.
 pub fn bufferedAmount(c: *Connection) usize {
     c.lock();
-    const queued = c.outbound.used;
-    c.unlock();
-    return queued + c.unacknowledged.load(.acquire);
+    defer c.unlock();
+    var bytes = c.unacknowledged;
+    for (c.queues) |q| bytes += q.queued_bytes;
+    return bytes;
 }
 
 /// Bytes accepted on `channel` and not yet transmitted, as of the runtime's
@@ -577,7 +579,7 @@ pub fn stats(c: *Connection) Stats {
         .ended = c.terminal_reason != null,
         .terminal_reason = c.terminal_reason,
         .queued = c.outbound.used,
-        .unacknowledged = c.unacknowledged.load(.acquire),
+        .unacknowledged = c.unacknowledged,
         .accepted = c.accepted,
         .refused = c.refused,
         .abandoned = c.abandoned,
@@ -651,8 +653,11 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
         consumed += record.span;
     }
 
+    const unacknowledged = p.stats().bytes_unacknowledged;
     var wake = false;
     c.lock();
+    // Publish the SCTP bytes and retire the queue records in one snapshot.
+    c.unacknowledged = unacknowledged;
     c.finishReadLocked();
     if (consumed != 0) {
         c.moveToSctpLocked(consumed);
@@ -674,7 +679,6 @@ pub fn pump(c: *Connection, rt: *Runtime, p: *Peer) void {
             if (now >= deadline) return c.abortPeer(p);
         }
     }
-    c.unacknowledged.store(p.stats().bytes_unacknowledged, .release);
     if (wake) c.signal();
     syncPause(p, paused);
 }
@@ -898,6 +902,26 @@ pub fn detach(c: *Connection) void {
     c.unlock();
     c.signal();
     c.release();
+}
+
+test "buffered amount counts payload once across the SCTP handoff" {
+    var c: Connection = undefined;
+    c.io = std.testing.io;
+    c.mutex = .init;
+    c.outbound = try .init(std.testing.allocator, 128);
+    defer c.outbound.deinit(std.testing.allocator);
+    const span = recordSize(7);
+    const record = c.outbound.reserve(span).?;
+    @as(*Header, @ptrCast(record.ptr)).* = .{ .len = 7, .channel = .{ .index = 0, .generation = 1 }, .kind = .message };
+    var queues = [_]ChannelQueue{.{ .queued_bytes = 7, .queued_cost = messageCost(7) }};
+    c.queues = &queues;
+    c.queued_cost = messageCost(7);
+    c.sctp_charged = 0;
+    c.unacknowledged = 11;
+    try std.testing.expectEqual(18, c.bufferedAmount());
+    c.moveToSctpLocked(span);
+    c.unacknowledged += 7;
+    try std.testing.expectEqual(18, c.bufferedAmount());
 }
 
 test "ring wraps records and never splits one" {
