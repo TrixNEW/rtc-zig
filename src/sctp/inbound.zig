@@ -236,11 +236,21 @@ pub const Receiver = struct {
         return .{ .stream = entry.stream, .ppid = entry.ppid, .data = r.ready_bytes.items[entry.offset..][0..entry.len] };
     }
 
-    /// Frees the space of delivered messages once all of them are consumed.
+    /// A slow reader may never empty the queue. Reclaim in batches so
+    /// moving the remaining messages costs at most three times the drain.
     pub fn releaseDelivered(r: *Receiver) void {
-        if (r.ready_head != r.ready.items.len) return;
-        r.ready.clearRetainingCapacity();
-        r.ready_bytes.clearRetainingCapacity();
+        if (r.ready_head == 0) return;
+        if (r.ready_head == r.ready.items.len) {
+            r.ready.clearRetainingCapacity();
+            r.ready_bytes.clearRetainingCapacity();
+        } else {
+            const bytes = r.ready.items[r.ready_head].offset;
+            const drained = bytes + r.ready_head * message_overhead;
+            if (drained < (r.ready_bytes.items.len + r.ready.items.len * message_overhead) / 4) return;
+            r.ready.replaceRangeAssumeCapacity(0, r.ready_head, &.{});
+            r.ready_bytes.replaceRangeAssumeCapacity(0, bytes, &.{});
+            for (r.ready.items) |*entry| entry.offset -= bytes;
+        }
         r.ready_head = 0;
     }
 

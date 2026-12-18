@@ -249,8 +249,11 @@ pub fn pollEvent(a: *Association, message_limit: usize) ?Event {
     while (a.event_head < a.events.items.len) {
         const entry = a.events.items[a.event_head];
         if (entry == .message and (a.peekMessageSize() orelse 0) > message_limit) {
-            if (a.sender) |*sender| if (sender.low_events.pop()) |stream| return .{ .buffered_amount_low = stream };
-            return null;
+            if (a.event_head >= a.events.items.len - a.event_head) {
+                a.events.replaceRangeAssumeCapacity(0, a.event_head, &.{});
+                a.event_head = 0;
+            }
+            break;
         }
         a.event_head += 1;
         switch (entry) {
@@ -265,10 +268,12 @@ pub fn pollEvent(a: *Association, message_limit: usize) ?Event {
             },
         }
     }
-    a.events.clearRetainingCapacity();
-    a.event_head = 0;
-    a.queued_messages = 0;
-    a.queued_resets = 0;
+    if (a.event_head == a.events.items.len) {
+        a.events.clearRetainingCapacity();
+        a.event_head = 0;
+        a.queued_messages = 0;
+        a.queued_resets = 0;
+    }
     if (a.receiver) |*receiver| {
         receiver.releaseDelivered();
         // A peer stalled on a closed window probes only every RTO.
@@ -419,6 +424,39 @@ fn queueDeliveries(a: *Association) void {
         // the sender see an acknowledgement without application delivery.
         a.events.append(a.allocator, .message) catch return a.abort();
     }
+}
+
+test "partial reads reopen the window while later messages remain blocked" {
+    var random = std.Random.DefaultPrng.init(21);
+    var a: Association = undefined;
+    a.init(std.testing.allocator, random.random(), .{}, 1200);
+    defer a.deinit();
+    a.state = .established;
+    a.receiver = .init(std.testing.allocator, 10, 16384, false);
+    for (0..16) |i| {
+        const payload: [960]u8 = @splat(@intCast(i));
+        _ = try a.receiver.?.receive(.{
+            .flags = .{ .begin = true, .end = true },
+            .tsn = @intCast(10 + i),
+            .stream = 1,
+            .mid = @intCast(i),
+            .ppid = 53,
+            .payload = &payload,
+        });
+    }
+    a.queueDeliveries();
+    a.receiver.?.advertised = a.receiver.?.window();
+    for (0..16) |i| {
+        if (i == 8) {
+            try std.testing.expect(a.pollEvent(0) == null);
+            try std.testing.expect(a.sack_needed);
+            try std.testing.expect(a.receiver.?.window() >= 8192);
+        }
+        const m = a.pollEvent(960).?.message;
+        try std.testing.expect(std.mem.allEqual(u8, m.data, @intCast(i)));
+    }
+    try std.testing.expect(a.pollEvent(0) == null);
+    try std.testing.expectEqual(16384, a.receiver.?.window());
 }
 
 test "an accepted message cannot silently lose its delivery event" {
