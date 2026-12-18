@@ -15,6 +15,8 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
 static int gathered = 0;
+static int closed = 0;
+static int channels[2], channel_count = 0;
 
 static void fail(const char *what) {
 	fprintf(stderr, "libdatachannel: %s\n", what);
@@ -35,6 +37,12 @@ static void on_state(int pc, rtcState state, void *ptr) {
 	static const char *names[] = {"new", "connecting", "connected", "disconnected", "failed", "closed"};
 	fprintf(stderr, "libdatachannel: connection %s\n", names[state]);
 	if (state == RTC_FAILED) exit(1);
+	if (state == RTC_CLOSED) {
+		pthread_mutex_lock(&lock);
+		closed = 1;
+		pthread_cond_signal(&cond);
+		pthread_mutex_unlock(&lock);
+	}
 }
 
 static void on_message(int dc, const char *data, int size, void *ptr) {
@@ -55,6 +63,13 @@ static void on_closed(int dc, void *ptr) {
 }
 
 static void attach(int dc) {
+	pthread_mutex_lock(&lock);
+	if (dc < 0 || channel_count == 2 || closed) {
+		pthread_mutex_unlock(&lock);
+		fail("unexpected data channel");
+	}
+	channels[channel_count++] = dc;
+	pthread_mutex_unlock(&lock);
 	rtcSetMessageCallback(dc, on_message);
 	rtcSetOpenCallback(dc, on_open);
 	rtcSetClosedCallback(dc, on_closed);
@@ -111,6 +126,7 @@ static void read_description(char *type, size_t type_size, char *sdp, size_t sdp
 }
 
 int main(int argc, char **argv) {
+	alarm(60);
 	int offer = argc > 1 && strcmp(argv[1], "-role=offer") == 0;
 	rtcInitLogger(RTC_LOG_WARNING, NULL);
 
@@ -149,7 +165,15 @@ int main(int argc, char **argv) {
 	char drain[256];
 	while (fgets(drain, sizeof drain, stdin)) {
 	}
-	rtcDeletePeerConnection(pc);
+	// Finish asynchronous close before rtcCleanup clears the global handle maps.
+	alarm(15);
+	if (rtcClosePeerConnection(pc) < 0) fail("close peer connection");
+	pthread_mutex_lock(&lock);
+	while (!closed) pthread_cond_wait(&cond, &lock);
+	pthread_mutex_unlock(&lock);
+	for (int i = 0; i < channel_count; ++i)
+		if (rtcDeleteDataChannel(channels[i]) < 0) fail("delete data channel");
+	if (rtcDeletePeerConnection(pc) < 0) fail("delete peer connection");
 	rtcCleanup();
 	return 0;
 }

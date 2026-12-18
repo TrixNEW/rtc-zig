@@ -51,11 +51,22 @@ fn run(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv:
     try argv.append(gpa, if (role == .offer) "-role=answer" else "-role=offer");
 
     var child = try std.process.spawn(io, .{ .argv = argv.items, .stdin = .pipe, .stdout = .pipe });
-    defer {
-        if (child.stdin) |stdin| stdin.close(io);
-        child.stdin = null;
-        _ = child.wait(io) catch {};
+    const result = exchange(gpa, io, certificate, peer_argv, role, interleaving, &child);
+    child.stdin.?.close(io);
+    child.stdin = null;
+    const term = child.wait(io) catch |err| {
+        child.kill(io);
+        return err;
+    };
+    const negotiated = try result;
+    if (!term.success()) {
+        std.debug.print("  echo peer {f}\n", .{term});
+        return error.PeerExited;
     }
+    return negotiated;
+}
+
+fn exchange(gpa: std.mem.Allocator, io: Io, certificate: *rtc.Certificate, peer_argv: []const [:0]const u8, role: Role, interleaving: bool, child: *std.process.Child) !bool {
     var read_buffer: [64 * 1024]u8 = undefined;
     var child_out = child.stdout.?.reader(io, &read_buffer);
 
