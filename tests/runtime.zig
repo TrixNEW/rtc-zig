@@ -41,6 +41,22 @@ const Pair = struct {
     }
 };
 
+test "reusing a slot coalesces pending work across peer generations" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const rt = &pair.a;
+    for (0..32) |i| {
+        const h = try rt.createPeer(.{ .certificate = &pair.certificate, .seed = undefined }, .{});
+        rt.peer(h).?.markDirty();
+        if (i % 4 == 3) try rt.poll(0);
+        rt.destroyPeer(h);
+        try testing.expect(rt.dirty.items.len <= 1);
+        try testing.expect(rt.eventful.items.len <= 1);
+    }
+    try testing.expect(rt.pollEvent() == null);
+}
+
 test "replacing a deadline cannot accumulate unbounded stale timers" {
     var pair: Pair = undefined;
     try pair.init();

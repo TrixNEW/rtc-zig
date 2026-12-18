@@ -104,6 +104,9 @@ const Slot = struct {
     peer: ?*Peer = null,
     generation: u32 = 0,
     timer_at: ?u64 = null,
+    // The work lists hold slot indices. Membership survives peer reuse
+    // until the corresponding index is consumed.
+    in_dirty: bool = false,
     has_events: bool = false,
     ufrag: [8]u8 = undefined,
     /// Still routed while the peer answers its pre-restart credentials.
@@ -376,7 +379,6 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
     }
 
     try rt.ufrags.ensureUnusedCapacity(rt.allocator, 1);
-    try rt.dirty.ensureUnusedCapacity(rt.allocator, 1);
     const index = rt.free.pop() orelse blk: {
         try rt.free.ensureTotalCapacity(rt.allocator, rt.slots.items.len + 1);
         try rt.slots.append(rt.allocator, .{});
@@ -397,10 +399,14 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
 
 fn onDirty(context: *anyopaque, p: *Peer) void {
     const rt: *Runtime = @ptrCast(@alignCast(context));
+    const slot = &rt.slots.items[p.user];
+    if (slot.in_dirty) return;
     // The peer stays marked dirty, so the overflow scan finds it.
     rt.dirty.append(rt.allocator, @intCast(p.user)) catch {
         rt.dirty_overflow = true;
+        return;
     };
+    slot.in_dirty = true;
 }
 
 pub fn peer(rt: *Runtime, handle: Handle) ?*Peer {
@@ -440,7 +446,6 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     p.destroy();
     slot.peer = null;
     slot.timer_at = null;
-    slot.has_events = false;
     slot.generation +%= 1;
     rt.free.appendAssumeCapacity(handle.index);
     rt.live -= 1;
@@ -732,8 +737,10 @@ fn flush(rt: *Runtime) !void {
         std.mem.swap(std.ArrayList(u32), &rt.dirty, &rt.flushing);
         defer rt.flushing.clearRetainingCapacity();
         for (rt.flushing.items) |index| {
-            const p = rt.slots.items[index].peer orelse continue;
-            rt.flushPeer(current, index, p);
+            const slot = &rt.slots.items[index];
+            slot.in_dirty = false;
+            const p = slot.peer orelse continue;
+            if (p.dirty) rt.flushPeer(current, index, p);
         }
     }
     rt.sendOutgoing();
