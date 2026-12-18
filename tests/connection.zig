@@ -286,6 +286,38 @@ test "destroying a peer wakes waiters and ends both sides of the connection" {
     try testing.expectError(error.Closed, w.ca.send(w.reliable, "late", true));
 }
 
+test "channel close rejects subsequent sends without closing the other channel" {
+    var w: World = undefined;
+    try w.init(.{});
+    defer w.deinit();
+    try waitOpen(w.ca, w.unreliable);
+    try w.ca.send(w.reliable, "last", true);
+    try w.ca.closeChannel(w.reliable);
+    try testing.expectError(error.InvalidChannel, w.ca.send(w.reliable, "late", true));
+    try testing.expectError(error.InvalidChannel, w.ca.closeChannel(w.reliable));
+    try w.ca.send(w.unreliable, "still open", true);
+    const deadline = std.Io.Timestamp.now(w.io(), .awake).addDuration(.fromSeconds(5));
+    var received = false;
+    while (true) {
+        const token = w.cb.prepare();
+        while (w.cb.receive()) |event| switch (event) {
+            .message => |m| if (std.mem.eql(u8, m.data, "last")) {
+                try testing.expect(!received);
+                received = true;
+            },
+            .channel_closed => {
+                try testing.expect(received);
+                try testing.expectEqual(0, w.ca.stats().abandoned);
+                return;
+            },
+            .closed => return error.Closed,
+            else => {},
+        };
+        if (std.Io.Timestamp.now(w.io(), .awake).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try w.cb.wait(token, .{ .deadline = .{ .raw = deadline, .clock = .awake } });
+    }
+}
+
 test "close delivers everything queued before it" {
     var w: World = undefined;
     try w.init(.{ .send_queue = 32 * 1024 });

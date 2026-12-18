@@ -246,7 +246,7 @@ fn random(p: *Peer) std.Random {
 }
 
 fn emit(p: *Peer, event: Event) void {
-    p.events.append(p.allocator, event) catch {};
+    p.events.append(p.allocator, event) catch return p.fail(if (p.has_association) .sctp_failed else .ice_failed);
     p.markDirty();
 }
 
@@ -493,7 +493,7 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
                 const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);
                 const packet = record orelse break;
                 p.last_authenticated_data = now;
-                if (p.has_association) p.association.handlePacket(now, packet) catch {};
+                if (p.has_association) p.association.handlePacket(now, packet) catch return p.fail(.sctp_failed);
             }
         },
         else => {},
@@ -649,7 +649,11 @@ pub fn pollEventWithin(p: *Peer, limit: usize) ?Event {
         p.event_head = 0;
         if (!p.has_association) return p.pollClose();
 
-        const event = p.association.pollEvent(message_limit) orelse {
+        // An over-limit record can never fit the application queue. Consume it
+        // here so handleMessage can reject it instead of holding it forever.
+        const event = p.association.pollEvent(message_limit) orelse blocked: {
+            if (!p.receive_paused and (p.association.peekMessageSize() orelse 0) > p.config.max_message_size)
+                break :blocked p.association.pollEvent(std.math.maxInt(usize)).?;
             // Draining messages can reopen the receive window, which the remote should hear about.
             if (p.association.wantsToSend()) p.markDirty();
             if (p.association.hasEvents()) return null;
@@ -657,6 +661,7 @@ pub fn pollEventWithin(p: *Peer, limit: usize) ?Event {
         };
         switch (event) {
             .established => {
+                if (p.close_reason != null) continue;
                 p.state = .connected;
                 p.connect_deadline = null;
                 p.openChannels();

@@ -448,10 +448,11 @@ pub fn closeChannel(c: *Connection, channel: Peer.Channel) SendError!void {
     c.lock();
     defer c.unlock();
     if (c.runtime == null or c.terminal_reason != null or c.close_requested or c.abort_requested) return error.Closed;
-    if (c.queueOf(channel) == null) return error.InvalidChannel;
+    const q = c.queueOf(channel) orelse return error.InvalidChannel;
     const record = c.outbound.reserve(recordSize(0)) orelse return c.refuseLocked();
     const header: *Header = @ptrCast(record.ptr);
     header.* = .{ .len = 0, .channel = channel, .kind = .close_channel };
+    q.tag = 0;
     c.scheduleLocked();
 }
 

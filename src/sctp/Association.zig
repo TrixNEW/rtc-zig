@@ -235,7 +235,10 @@ pub fn peekMessageSize(a: *const Association) ?usize {
 }
 
 fn emit(a: *Association, event: Event) void {
-    a.events.append(a.allocator, .{ .event = event }) catch return;
+    a.events.append(a.allocator, .{ .event = event }) catch {
+        if (event != .closed) a.abort();
+        return;
+    };
     if (event == .incoming_reset) a.queued_resets += 1;
 }
 
@@ -412,8 +415,30 @@ fn queueDeliveries(a: *Association) void {
     const receiver = &a.receiver.?;
     const ready = receiver.ready.items.len - receiver.ready_head;
     while (a.queued_messages < ready) : (a.queued_messages += 1) {
-        a.events.append(a.allocator, .message) catch return;
+        // The receiver already accepted this TSN. Losing the event would let
+        // the sender see an acknowledgement without application delivery.
+        a.events.append(a.allocator, .message) catch return a.abort();
     }
+}
+
+test "an accepted message cannot silently lose its delivery event" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var random = std.Random.DefaultPrng.init(21);
+    var a: Association = undefined;
+    a.init(failing.allocator(), random.random(), .{}, 1200);
+    defer a.deinit();
+    a.state = .established;
+    a.receiver = .init(std.testing.allocator, 10, 4096, false);
+    _ = try a.receiver.?.receive(.{
+        .flags = .{ .begin = true, .end = true },
+        .tsn = 10,
+        .stream = 1,
+        .mid = 0,
+        .ppid = 53,
+        .payload = "one",
+    });
+    a.queueDeliveries();
+    try std.testing.expectEqual(.aborted, a.close_reason.?);
 }
 
 fn handleInit(a: *Association, c: chunk.Chunk) Allocator.Error!void {

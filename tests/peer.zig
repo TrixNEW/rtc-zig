@@ -576,6 +576,24 @@ fn expectSequenced(messages: anytype, size: usize, count: u32) !void {
     try testing.expectEqual(count, expected);
 }
 
+test "an oversized message fails even when the receive buffer cannot hold it" {
+    var n: Network = undefined;
+    try n.init(16, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    const channels = try nethernetChannels(n.a.peer);
+    try n.negotiate();
+    try n.runUntil(10_000, bothOpened);
+    n.b.peer.config.max_message_size = 4;
+    n.b.peer.pauseReceive();
+    try n.a.peer.send(channels[0], "oversize", true);
+    try runFor(&n, 100);
+    n.b.peer.resumeReceive();
+    while (n.b.peer.pollEventWithin(4)) |event| {
+        try testing.expect(event != .message);
+    }
+    try testing.expectEqual(rtc.Peer.State.failed, n.b.peer.getState());
+}
+
 test "a paused receiver holds its window shut without failing and resumes in order" {
     var n: Network = undefined;
     try n.init(15, .{ .certificate = undefined, .seed = undefined });
