@@ -41,6 +41,22 @@ const Pair = struct {
     }
 };
 
+test "replacing a deadline cannot accumulate unbounded stale timers" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    const h = try pair.a.createPeer(.{ .certificate = &pair.certificate, .seed = undefined }, .{});
+    const p = pair.a.peer(h).?;
+    const end = pair.a.now() + 60 * std.time.ns_per_s;
+    for (0..256) |i| {
+        p.connect_deadline = end - i;
+        p.markDirty();
+        try pair.a.poll(0);
+    }
+    try testing.expect(pair.a.timers.count() <= 64);
+    try testing.expectEqual(end - 255, pair.a.timers.peek().?.at);
+}
+
 test "runtimes connect over loopback and exchange messages" {
     var pair: Pair = undefined;
     try pair.init();

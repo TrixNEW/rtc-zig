@@ -375,11 +375,11 @@ pub fn createPeer(rt: *Runtime, config: Peer.Config, options: PeerOptions) !Hand
         if (rt.reflexive) |mapped| try p.addReflexiveCandidate(if (mapped == .ip6) net.host_ip6 else net.host_ip4, mapped);
     }
 
-    try rt.slots.ensureUnusedCapacity(rt.allocator, 1);
     try rt.ufrags.ensureUnusedCapacity(rt.allocator, 1);
     try rt.dirty.ensureUnusedCapacity(rt.allocator, 1);
     const index = rt.free.pop() orelse blk: {
-        rt.slots.appendAssumeCapacity(.{});
+        try rt.free.ensureTotalCapacity(rt.allocator, rt.slots.items.len + 1);
+        try rt.slots.append(rt.allocator, .{});
         break :blk @as(u32, @intCast(rt.slots.items.len - 1));
     };
     const slot = &rt.slots.items[index];
@@ -442,7 +442,7 @@ pub fn destroyPeer(rt: *Runtime, handle: Handle) void {
     slot.timer_at = null;
     slot.has_events = false;
     slot.generation +%= 1;
-    rt.free.append(rt.allocator, handle.index) catch {};
+    rt.free.appendAssumeCapacity(handle.index);
     rt.live -= 1;
 }
 
@@ -869,6 +869,16 @@ fn schedule(rt: *Runtime, index: u32, p: *Peer) void {
         return;
     };
     if (slot.timer_at == at) return;
+    // Earlier deadlines can bury stale entries indefinitely. Rebuild in
+    // retained storage, which already fits every live slot.
+    if (rt.timers.count() >= @max(64, 2 * rt.slots.items.len)) {
+        rt.timers.clearRetainingCapacity();
+        for (rt.slots.items, 0..) |s, i| {
+            const deadline = s.timer_at orelse continue;
+            if (i == index) continue;
+            rt.timers.push(rt.allocator, .{ .at = deadline, .index = @intCast(i), .generation = s.generation }) catch unreachable;
+        }
+    }
     rt.timers.push(rt.allocator, .{ .at = at, .index = index, .generation = slot.generation }) catch {
         slot.timer_at = null;
         rt.timer_retry = true;
