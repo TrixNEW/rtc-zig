@@ -128,6 +128,7 @@ const Pair = struct {
     /// asked to nominate this pair, which takes effect once a check succeeds.
     nominate: bool = false,
     nominated: bool = false,
+    triggered: bool = false,
     attempts: u8 = 0,
     /// Role the last check claimed, which decides how a 487 is resolved.
     role: Role = .controlling,
@@ -330,7 +331,10 @@ pub const Agent = struct {
         for (a.local.items) |local| if (local.address.eql(&candidate.address)) return;
         for (a.remote.items) |*existing| {
             if (existing.address.eql(&candidate.address)) {
-                if (existing.kind == .prflx) existing.* = candidate;
+                if (existing.kind == .prflx) {
+                    existing.* = candidate;
+                    a.recomputePriorities();
+                }
                 return;
             }
         }
@@ -654,6 +658,12 @@ pub const Agent = struct {
         // Triggered check (RFC 8445 section 7.3.1.4).
         switch (pair.state) {
             .waiting, .failed => {
+                if (a.remote_ufrag == null) {
+                    // The authenticated request beat the answer. Check this path
+                    // before ordinary pairs once the remote password is known.
+                    pair.triggered = true;
+                    return;
+                }
                 pair.attempts = 0;
                 try a.sendCheck(now, index, outbox);
             },
@@ -886,6 +896,7 @@ pub const Agent = struct {
         const remote_ufrag = if (a.remote_ufrag) |u| u.slice() else return;
         const pair = &a.pairs.items[index];
         if (pair.attempts == 0) a.newTransaction(&pair.transaction);
+        pair.triggered = false;
         pair.state = .in_progress;
         pair.role = a.role;
         pair.attempts += 1;
@@ -945,7 +956,7 @@ pub const Agent = struct {
             const pacing = !a.hasNomination();
             for (a.pairs.items) |p| {
                 if (p.state == .in_progress) consider(&next, p.retransmit_at);
-                if (p.state == .waiting and pacing) consider(&next, a.next_check_at);
+                if (p.state == .waiting and (pacing or p.triggered)) consider(&next, a.next_check_at);
             }
         }
         if (a.nominate_at) |at| consider(&next, at);
@@ -1024,10 +1035,16 @@ pub const Agent = struct {
             }
         };
 
-        if (a.hasNomination() or now < a.next_check_at) return;
+        if (now < a.next_check_at) return;
+        const nominated = a.hasNomination();
         var best: ?u16 = null;
         for (a.pairs.items, 0..) |p, i| {
             if (p.state != .waiting) continue;
+            if (p.triggered) {
+                best = @intCast(i);
+                break;
+            }
+            if (nominated) continue;
             if (best == null or p.priority > a.pairs.items[best.?].priority) best = @intCast(i);
         }
         if (best) |index| {
@@ -1160,6 +1177,39 @@ test "full agents connect and nominate" {
     try testing.expect(a.selectedPath().?.remote.eql(&t.b_address));
     try testing.expect(b.selectedPath().?.remote.eql(&t.a_address));
     try testing.expectEqual(Candidate.Kind.prflx, b.remote.items[0].kind);
+}
+
+test "a check received before the answer precedes higher priority host pairs" {
+    var seed = std.Random.DefaultPrng.init(9);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer b.deinit();
+    var t: TestNet = .{
+        .a = &a,
+        .b = &b,
+        .a_address = try IpAddress.parse("10.0.0.1", 1000),
+        .b_address = try IpAddress.parse("10.0.0.2", 2000),
+    };
+    defer t.deinit();
+    try a.addHost(net.host_ip4, t.a_address);
+    try b.addHost(net.host_ip4, t.b_address);
+    try b.setRemoteCredentials(a.localUfrag(), a.localPwd());
+    try b.addRemoteCandidate(a.localCandidates()[0]);
+    try t.tick(&b, &t.b_out);
+    try t.deliver(&t.b_out, t.b_address, &a, &t.a_out);
+    try t.deliver(&t.a_out, t.a_address, &b, &t.b_out);
+
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    var other = b.localCandidates()[0];
+    other.address = try IpAddress.parse("10.0.0.3", 2000);
+    other.priority += 1;
+    try a.addRemoteCandidate(other);
+    try a.addRemoteCandidate(b.localCandidates()[0]);
+    try t.tick(&a, &t.a_out);
+    var buffer: [net.max_datagram]u8 = undefined;
+    const first = t.a_out.pop(&buffer) orelse return error.MissingCheck;
+    try testing.expect(first.to.eql(&t.b_address));
 }
 
 test "role conflict resolves to one controlling agent" {
