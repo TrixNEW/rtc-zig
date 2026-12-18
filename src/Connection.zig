@@ -489,6 +489,11 @@ pub fn hasPending(c: *Connection) bool {
 
 /// Releases the previous event and borrows the next, if any.
 pub fn receive(c: *Connection) ?Event {
+    return c.receiveWithin(std.math.maxInt(usize)) catch unreachable;
+}
+
+/// A message larger than the caller's buffer remains queued for retry.
+pub fn receiveWithin(c: *Connection, limit: usize) error{NoSpaceLeft}!?Event {
     c.lock();
     defer c.unlock();
     if (c.borrowed != 0) {
@@ -508,8 +513,9 @@ pub fn receive(c: *Connection) ?Event {
         };
         return null;
     };
-    c.borrowed = record.span;
     const h = record.header;
+    if (h.kind == .message and record.payload.len > limit) return error.NoSpaceLeft;
+    c.borrowed = record.span;
     return switch (h.kind) {
         .message => .{ .message = .{ .channel = h.channel, .binary = h.flags.binary, .data = record.payload } },
         .connected => .connected,
