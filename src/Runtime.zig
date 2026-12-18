@@ -198,7 +198,7 @@ pub fn init(rt: *Runtime, allocator: Allocator, io: Io, config: Config) !void {
     const shared = try allocator.create(Endpoint);
     errdefer allocator.destroy(shared);
     shared.* = .{
-        .socket = try .open(io, config.bind, .{ .dual_stack = dual_stack, .reuse_port = config.shard != null }),
+        .socket = try .open(io, config.bind, .{ .dual_stack = dual_stack, .reuse_port = config.shard != null, .receive_buffer = 16 << 20 }),
         .owner = null,
         .id = if (dual_stack) net.host_ip6 else net.host_ip4,
     };

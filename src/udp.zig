@@ -22,6 +22,7 @@ pub const Outgoing = struct {
 const buffer_bytes = 4 << 20;
 
 pub const Options = struct {
+    receive_buffer: c_int = buffer_bytes,
     /// For an IPv6 address, accept IPv4 too.
     dual_stack: bool = false,
     /// Join the `SO_REUSEPORT` group on the address (Linux only).
@@ -214,8 +215,9 @@ const PosixSocket = struct {
         if (options.reuse_port or options.connect != null) return error.Unsupported;
         const socket = try address.bind(io, .{ .mode = .dgram, .protocol = .udp, .ip6_only = if (options.dual_stack) false else null });
         const size = std.mem.toBytes(@as(c_int, buffer_bytes));
+        const receive_size = std.mem.toBytes(options.receive_buffer);
         // Larger buffers are an optimization; the defaults still work.
-        std.posix.setsockopt(socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &size) catch {};
+        std.posix.setsockopt(socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &receive_size) catch {};
         std.posix.setsockopt(socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &size) catch {};
         return .{ .socket = socket, .local = socket.address };
     }
@@ -296,7 +298,7 @@ const LinuxSocket = struct {
         // A connected socket carries one peer; the defaults suit it.
         if (options.connect == null) {
             // Larger buffers are an optimization; the kernel caps them at rmem_max and wmem_max.
-            setOption(handle, sol_socket, so_rcvbuf, buffer_bytes);
+            setOption(handle, sol_socket, so_rcvbuf, options.receive_buffer);
             setOption(handle, sol_socket, so_sndbuf, buffer_bytes);
         }
 
@@ -582,16 +584,23 @@ const WindowsSocket = struct {
     extern "ws2_32" fn sendto(s: SOCKET, buf: [*]const u8, len: c_int, flags: c_int, to: *const anyopaque, to_len: c_int) callconv(.winapi) c_int;
     extern "ws2_32" fn recvfrom(s: SOCKET, buf: [*]u8, len: c_int, flags: c_int, from: *anyopaque, from_len: *c_int) callconv(.winapi) c_int;
 
+    var startup_mutex: Io.Mutex = .init;
     var started: std.atomic.Value(bool) = .init(false);
 
+    fn start(io: Io) !void {
+        if (started.load(.acquire)) return;
+        startup_mutex.lockUncancelable(io);
+        defer startup_mutex.unlock(io);
+        if (started.load(.monotonic)) return;
+        var data: [512]u8 = undefined;
+        if (WSAStartup(0x0202, &data) != 0) return error.NetworkUnavailable;
+        started.store(true, .release);
+    }
+
     pub fn open(io: Io, address: IpAddress, options: Options) !WindowsSocket {
-        _ = io;
         if (options.reuse_port or options.connect != null) return error.Unsupported;
         const dual_stack = options.dual_stack;
-        if (!started.swap(true, .acq_rel)) {
-            var data: [512]u8 = undefined;
-            if (WSAStartup(0x0202, &data) != 0) return error.NetworkUnavailable;
-        }
+        try start(io);
 
         const family: c_int = if (address == .ip6) ws2.AF.INET6 else ws2.AF.INET;
         const s = socket(family, 2, 17);
@@ -603,7 +612,7 @@ const WindowsSocket = struct {
             _ = setsockopt(s, 41, 27, &v6only, @sizeOf(c_int));
         }
         const size: c_int = buffer_bytes;
-        _ = setsockopt(s, 0xffff, 0x1002, &size, @sizeOf(c_int));
+        _ = setsockopt(s, 0xffff, 0x1002, &options.receive_buffer, @sizeOf(c_int));
         _ = setsockopt(s, 0xffff, 0x1001, &size, @sizeOf(c_int));
         // Otherwise an ICMP port unreachable for one peer fails the next receive (SIO_UDP_CONNRESET).
         var off: u32 = 0;
