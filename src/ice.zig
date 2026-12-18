@@ -189,6 +189,7 @@ pub const Agent = struct {
     consent_transactions: [2]?stun.TransactionId = @splat(null),
 
     events: std.ArrayList(Event) = .empty,
+    event_failed: bool = false,
 
     pub fn init(allocator: Allocator, random: std.Random, config: Config, role: Role) Agent {
         var agent: Agent = .{
@@ -251,12 +252,20 @@ pub const Agent = struct {
     }
 
     pub fn pollEvent(a: *Agent) ?Event {
+        if (a.event_failed) {
+            a.event_failed = false;
+            a.events.clearRetainingCapacity();
+            a.state = .failed;
+            return .{ .state = .failed };
+        }
         if (a.events.items.len == 0) return null;
         return a.events.orderedRemove(0);
     }
 
     fn emit(a: *Agent, event: Event) void {
-        a.events.append(a.allocator, event) catch {};
+        a.events.append(a.allocator, event) catch {
+            if (a.state != .closed) a.event_failed = true;
+        };
     }
 
     fn setState(a: *Agent, state: State) void {
@@ -761,8 +770,7 @@ pub const Agent = struct {
 
         // Responses must come back on the same 5-tuple the check went out on.
         if (pair.base != base or !a.remote.items[pair.remote].address.eql(&from)) {
-            pair.state = .failed;
-            a.checkFailure();
+            a.failCheck(pair, now);
             return;
         }
 
@@ -775,8 +783,7 @@ pub const Agent = struct {
                 pair.state = .waiting;
                 a.next_check_at = @max(a.next_check_at, now + @as(u64, a.config.check_interval_ms) * ms);
             } else {
-                pair.state = .failed;
-                a.checkFailure();
+                a.failCheck(pair, now);
             }
             return;
         }
@@ -822,6 +829,15 @@ pub const Agent = struct {
         };
         try a.local.append(a.allocator, candidate);
         a.emit(.{ .candidate = candidate });
+    }
+
+    fn failCheck(a: *Agent, pair: *Pair, now: u64) void {
+        pair.state = .failed;
+        if (pair.nominate) {
+            pair.nominate = false;
+            if (a.role == .controlling) a.scheduleNomination(now);
+        }
+        a.checkFailure();
     }
 
     fn hasNomination(a: *const Agent) bool {
@@ -934,7 +950,7 @@ pub const Agent = struct {
     }
 
     pub fn timeout(a: *const Agent) ?u64 {
-        if (a.state == .closed) return null;
+        if (a.state == .closed or a.state == .failed) return null;
         var next: ?u64 = null;
         const consider = struct {
             fn f(current: *?u64, at: u64) void {
@@ -1012,12 +1028,7 @@ pub const Agent = struct {
         for (a.pairs.items, 0..) |*p, i| {
             if (p.state != .in_progress or now < p.retransmit_at) continue;
             if (p.attempts >= max_check_attempts) {
-                p.state = .failed;
-                if (p.nominate and a.role == .controlling) {
-                    p.nominate = false;
-                    a.scheduleNomination(now);
-                }
-                a.checkFailure();
+                a.failCheck(p, now);
                 continue;
             }
             try a.sendCheck(now, @intCast(i), outbox);
@@ -1161,6 +1172,42 @@ fn connectAgents(a: *Agent, b: *Agent, a_address: IpAddress, b_address: IpAddres
     var t: TestNet = .{ .a = a, .b = b, .a_address = a_address, .b_address = b_address, .loss = loss };
     try t.run(20 * std.time.ns_per_s);
     return t;
+}
+
+test "ICE event allocation failure reports a terminal state without a timer" {
+    var seed = std.Random.DefaultPrng.init(7);
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    var a = Agent.init(failing.allocator(), seed.random(), .{}, .controlled);
+    defer a.deinit();
+    a.nominate_at = 0;
+    a.setState(.checking);
+    try testing.expectEqual(State.failed, a.pollEvent().?.state);
+    try testing.expect(a.pollEvent() == null);
+    try testing.expect(a.timeout() == null);
+}
+
+test "a failed controlled nomination releases the remaining checklist" {
+    var seed = std.Random.DefaultPrng.init(21);
+    var a = Agent.init(testing.allocator, seed.random(), .{}, .controlled);
+    defer a.deinit();
+    var b = Agent.init(testing.allocator, seed.random(), .{}, .controlling);
+    defer b.deinit();
+    try a.addHost(net.host_ip4, try IpAddress.parse("10.0.0.1", 1000));
+    try b.addHost(net.host_ip4, try IpAddress.parse("10.0.0.2", 2000));
+    try a.setRemoteCredentials(b.localUfrag(), b.localPwd());
+    var other = b.localCandidates()[0];
+    try a.addRemoteCandidate(other);
+    other.address.setPort(3000);
+    try a.addRemoteCandidate(other);
+    const first = &a.pairs.items[0];
+    first.nominate = true;
+    first.state = .in_progress;
+    first.attempts = max_check_attempts;
+    first.retransmit_at = 0;
+    var out: net.Outbox = .init(64);
+    defer out.deinit(testing.allocator);
+    try a.runChecks(0, &out);
+    try testing.expect(a.pairs.items[1].state == .in_progress);
 }
 
 test "full agents connect and nominate" {

@@ -156,6 +156,7 @@ pub fn parse(text: []const u8) Error!Remote {
     var media_count: u8 = 0;
 
     var lines = std.mem.splitScalar(u8, text, '\n');
+    var data_lines: @TypeOf(lines) = undefined;
     while (lines.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (line.len == 0) continue;
@@ -174,6 +175,7 @@ pub fn parse(text: []const u8) Error!Remote {
             if (is_data and !found) {
                 found = true;
                 section = .data;
+                data_lines = lines;
                 r.section_index = media_count;
                 // Pre-RFC 8841 peers put the SCTP port in the format field.
                 if (std.mem.eql(u8, proto, "DTLS/SCTP")) sctp_port = std.fmt.parseInt(u16, format, 10) catch null;
@@ -228,12 +230,6 @@ pub fn parse(text: []const u8) Error!Remote {
             sctp_port = std.fmt.parseInt(u16, arg[0..space], 10) catch return error.InvalidSdp;
         } else if (std.mem.eql(u8, name, "max-message-size")) {
             r.max_message_size = std.fmt.parseInt(u64, arg, 10) catch return error.InvalidSdp;
-        } else if (std.mem.eql(u8, name, "candidate")) {
-            // Candidates this stack cannot use, such as TCP or mDNS names, are skipped.
-            const candidate = parseCandidate(value) catch continue;
-            if (r.candidate_count == max_candidates) continue;
-            r.candidates[r.candidate_count] = candidate;
-            r.candidate_count += 1;
         } else if (std.mem.eql(u8, name, "end-of-candidates")) {
             r.end_of_candidates = true;
         }
@@ -250,6 +246,16 @@ pub fn parse(text: []const u8) Error!Remote {
     }
     if (r.fingerprint_count == 0) return error.InvalidSdp;
     if (!validIceString(r.ice_ufrag, 4) or !validIceString(r.ice_pwd, 22)) return error.InvalidSdp;
+    // Media credentials can follow the candidates and override the session.
+    while (data_lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "m=")) break;
+        if (!std.mem.startsWith(u8, line, "a=candidate:")) continue;
+        const parsed = parseTrickle(line) catch continue;
+        if (parsed.ufrag) |tag| if (!std.mem.eql(u8, tag, r.ice_ufrag)) continue;
+        r.candidates[r.candidate_count] = parsed.candidate;
+        r.candidate_count += 1;
+        if (r.candidate_count == max_candidates) break;
+    }
     return r;
 }
 
@@ -431,6 +437,15 @@ test "parses a browser offer" {
     try testing.expectEqual(@as(u16, 46243), candidates[0].address.getPort());
     try testing.expectEqual(ice.Candidate.Kind.srflx, candidates[1].kind);
     try testing.expect(candidates[1].related != null);
+}
+
+test "inline candidates use the final media ICE generation" {
+    const r = try parse("a=ice-ufrag:old1\r\n" ++ chrome_offer ++
+        "a=candidate:1 1 udp 1 192.0.2.1 1234 typ host ufrag old1\r\n" ++
+        "a=candidate:2 1 udp 1 192.0.2.2 2345 typ host ufrag new1\r\n" ++
+        "a=ice-ufrag:new1\r\n");
+    try testing.expectEqual(3, r.candidate_count);
+    try testing.expectEqual(2345, r.candidates[2].address.getPort());
 }
 
 test "round trips a local description" {
