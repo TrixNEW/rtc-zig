@@ -485,8 +485,9 @@ fn dispatch(p: *Peer, now: u64, socket: net.Socket, relay: ?*turn.Client, from: 
             p.agent.handleStun(now, socket, relay, from, &m, &p.outbox) catch {};
         },
         20...63 => {
-            if (!p.has_session) return;
-            if (!p.agent.isVerified(socket, relay, from)) return p.holdEarly(socket, relay, from, data);
+            // An authenticated check and ClientHello can outrun the SDP answer.
+            if ((!p.has_session or !p.session.started) and !dtls.Session.isClientHello(data)) return;
+            if (!p.has_session or !p.agent.isVerified(socket, relay, from)) return p.holdEarly(socket, relay, from, data);
             p.session.feed(now, data) catch return p.fail(.dtls_failed);
             while (true) {
                 const record = p.session.read(&p.plain) catch return p.fail(.dtls_failed);

@@ -349,6 +349,12 @@ pub const Session = struct {
         s.state = .connected;
     }
 
+    pub fn isClientHello(datagram: []const u8) bool {
+        return datagram.len >= 25 and datagram[0] == 22 and datagram[3] == 0 and datagram[4] == 0 and
+            datagram[13] == 1 and std.mem.readInt(u16, datagram[11..13], .big) >= 12 and
+            std.mem.readInt(u16, datagram[11..13], .big) <= datagram.len - 13;
+    }
+
     /// Feeds one datagram. After this, call `read` until it returns null.
     pub fn feed(s: *Session, now: u64, datagram: []const u8) Error!void {
         s.now = now;
@@ -357,8 +363,7 @@ pub const Session = struct {
         if (!s.started) {
             // A reused UDP mapping can deliver encrypted records from the previous
             // connection before ClientHello. They cannot start a DTLS session.
-            if (s.role == .client or records[0] != 22 or records[3] != 0 or records[4] != 0 or
-                records.len < 25 or records[13] != 1) return;
+            if (s.role == .client or !isClientHello(records)) return;
             s.started = true;
         }
         s.incoming = records;

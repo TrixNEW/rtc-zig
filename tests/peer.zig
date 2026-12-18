@@ -209,6 +209,29 @@ fn nethernetChannels(peer: *rtc.Peer) ![2]rtc.Peer.Channel {
     };
 }
 
+test "ClientHello arriving before the answer does not need a retransmission" {
+    var n: Network = undefined;
+    try n.init(1, .{ .certificate = undefined, .seed = undefined });
+    defer n.deinit();
+    _ = try nethernetChannels(n.a.peer);
+    var buffer: [4096]u8 = undefined;
+    var description: std.Io.Writer = .fixed(&buffer);
+    try n.a.peer.createOffer(n.now, &description);
+    try n.b.peer.setRemoteDescription(n.now, .offer, description.buffered());
+    description = .fixed(&buffer);
+    try n.b.peer.createAnswer(n.now, &description);
+
+    while (!n.b.peer.session.started) {
+        try testing.expect(try n.step());
+        try testing.expect(n.now < 100 * ms);
+    }
+    try testing.expect(try n.step());
+    try testing.expect(!n.a.peer.has_session);
+    try n.a.peer.setRemoteDescription(n.now, .answer, description.buffered());
+    try n.runUntil(300, bothConnected);
+    try testing.expect(n.now < 500 * ms);
+}
+
 test "peers connect, open channels in band, and exchange messages" {
     var n: Network = undefined;
     try n.init(1, .{ .certificate = undefined, .seed = undefined });
