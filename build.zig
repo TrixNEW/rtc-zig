@@ -19,8 +19,11 @@ pub fn build(b: *std.Build) void {
     if (mbedtls.gcm_fast) |library| rtc.linkLibrary(library);
 
     const test_step = b.step("test", "Run unit and integration tests");
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc })).step);
-    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mbedtls.crypto_tests })).step);
+    const filters: []const []const u8 = if (b.option([]const u8, "test-filter", "Run tests whose names contain this text")) |filter| &.{filter} else &.{};
+    const unit_step = b.step("unit-test", "Run unit tests");
+    test_step.dependOn(unit_step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rtc, .filters = filters })).step);
+    unit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mbedtls.crypto_tests, .filters = filters })).step);
 
     const integration = b.createModule(.{
         .root_source_file = b.path("tests/root.zig"),
@@ -32,7 +35,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(usize, "fuzz_iterations", b.option(usize, "fuzz-iterations", "Inputs per fuzz target") orelse 5000);
     integration.addOptions("options", options);
-    const integration_tests = b.addRunArtifact(b.addTest(.{ .root_module = integration }));
+    const integration_tests = b.addRunArtifact(b.addTest(.{ .root_module = integration, .filters = filters }));
     test_step.dependOn(&integration_tests.step);
     // `zig build fuzz -Doptimize=ReleaseSafe --fuzz[=limit]` explores the
     // coverage-guided targets. Debug builds carry no coverage instrumentation.

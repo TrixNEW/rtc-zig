@@ -94,6 +94,12 @@ are in [docs/protocol.md](docs/protocol.md). The main ones:
   [docs/readiness.md](docs/readiness.md) and, for the libdatachannel API that
   nethernet-zig uses, [docs/nethernet.md](docs/nethernet.md).
 
+## Testing
+
+Run `zig build unit-test` for library and crypto unit tests. To narrow a run,
+use a test name substring, for example `zig build unit-test -Dtest-filter=loopback`.
+Run `zig build test` without a filter for the full suite, including integration tests.
+
 ## License
 
 Apache-2.0. Mbed TLS is Apache-2.0 as well.
